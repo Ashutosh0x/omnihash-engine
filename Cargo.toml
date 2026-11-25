@@ -1,0 +1,12 @@
+[package]
+name = "omnihash-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Scratch-built zero-fee C++20 / OpenCL / CUDA / Rust cryptographic hashing, hardware telemetry, and MEP optimization engine"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

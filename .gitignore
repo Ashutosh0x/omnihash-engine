@@ -1,0 +1,28 @@
+# Rust & Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.obj
+
+# CMake standalone build folders
+/build/
+/cmake-build-*/
+
+# Operator runtime secrets, wallets, pool credentials, and local logs
+omnihash.toml
+omnihash_wallets.toml
+omnihash_payouts.toml
+*.cookie
+*.key
+*.pem
+*.log
+!reports/V030_STABILITY_15M_RAW.log
+*.env
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
+.idea/

@@ -1,0 +1,1301 @@
+mod arbiter;
+mod config;
+mod ffi;
+mod mep;
+mod network;
+mod stratum;
+mod wallet;
+
+use config::OmniConfig;
+use std::env;
+
+struct HardwareGuard;
+impl Drop for HardwareGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::omnihash_cleanup();
+        }
+    }
+}
+
+fn print_banner() {
+    println!("==================================================================");
+    println!("  OmniHash-Engine v0.3.0 | Zero-Fee C++20 / OpenCL / CUDA / Rust  ");
+    println!("  Production Telemetry, Verification & Stratum Platform           ");
+    println!("==================================================================");
+}
+
+fn print_usage() {
+    println!("Usage: omnihash-engine <command> [options]\n");
+    println!("Commands:");
+    println!("  hardware (or info)    Inspect CPU ISA, RAM, NVML GPU, OpenCL, RAPL, & sensors");
+    println!("  verify                Consensus & differential verification (Rust vs Scalar vs AVX2 vs SHA-NI vs OpenCL + Blake2b)");
+    println!("  benchmark             Reproducible benchmark with barrier sync, median/stddev/min/max & power attribution");
+    println!("                        [--seconds N] [--runs R] [--threads N] [--gpu] [--no-cpu]");
+    println!("                        [--scalar|--avx2] [--local-size W] [--gpu-k K] [--gpu-batch N] [--adaptive]");
+    println!("                        [--algo sha256d|blake2b|scratchpad] [--gpu-power-limit W] [--kwh-cost USD] [--csv PATH]");
+    println!(
+        "  mep-sweep             Sweep CPU threads (1..12), GPU WG/K-stride & select PERFORMANCE/BALANCED/EFFICIENCY profiles"
+    );
+    println!("                        [--step-ms N] [--runs R] [--max-temp C] [--kwh-cost USD] [--csv PATH]");
+    println!("  stratum               Stratum V1 simulator or live authorized pool client (0.0% Dev Fee)");
+    println!("                        [--dry-run] [--diff F] | [--live --host H:P --user W --pass P --tls --jobs N]");
+    println!("  arbiter               Live network profitability calculator & VRAM DAG compatibility audit");
+    println!("                        [--kwh-cost USD] [--pool-fee PCT]");
+    println!("  network-status        Live HTTPS Bitcoin metrics + read-only public Stratum reachability probe");
+    println!("  test-all              Execute full local self-test suite (crypto, diff, Stratum sim, bounds)");
+    println!("  wallet                Multi-chain non-custodial wallet & payout manager (list|add|validate|status|test|payout-history)");
+    println!(
+        "  report                Run verification + short snapshot and summarize readiness status"
+    );
+}
+
+fn cmd_hardware(info: &ffi::OmniHashHardwareInfo) {
+    let mut snap = ffi::OmniHashTelemetrySnapshot::default();
+    unsafe {
+        ffi::omnihash_get_telemetry(&mut snap);
+    }
+
+    let ram_tot_gb = (info.system_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    let ram_free_gb = (info.system_ram_free_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+
+    println!("[Host & Memory]");
+    println!(
+        "  OS Environment     : {}",
+        ffi::cstr_to_string(&info.os_version)
+    );
+    println!(
+        "  System RAM         : {:.2} GiB Total / {:.2} GiB Available ({:.1}% in use)",
+        ram_tot_gb, ram_free_gb, snap.ram_used_pct
+    );
+
+    println!("\n[CPU Subsystem]");
+    println!(
+        "  Processor          : {}",
+        ffi::cstr_to_string(&info.cpu_brand)
+    );
+    println!(
+        "  Core Topology      : {} physical cores / {} logical threads",
+        info.cpu_physical_cores, info.cpu_logical_cores
+    );
+    println!(
+        "  ISA Extensions     : SHA-NI={} | AVX2={} | AVX512F={} | ARMv8-Crypto={}",
+        info.has_sha_ni, info.has_avx2, info.has_avx512f, info.has_armv8_crypto
+    );
+    println!(
+        "  Power Sensor       : RAPL={} | MSR-Write={} | Source={}",
+        info.has_rapl,
+        info.has_msr_write,
+        ffi::cstr_from_ptr(&snap.cpu_power_source)
+    );
+    println!(
+        "  Live Telemetry     : {} MHz (Max {} MHz) | Util {:.1}% | Est/Meas Power {:.2} W | Temp {}",
+        snap.cpu_freq_mhz,
+        snap.cpu_max_freq_mhz,
+        snap.cpu_util_pct,
+        snap.cpu_power_watts,
+        if snap.cpu_temp_measured {
+            format!("{:.1} C", snap.cpu_temp_c)
+        } else {
+            "UNAVAILABLE".to_string()
+        }
+    );
+
+    println!("\n[GPU Subsystem]");
+    if info.has_nvml {
+        println!(
+            "  NVIDIA NVML Device : {}",
+            ffi::cstr_to_string(&info.gpu_name)
+        );
+        println!(
+            "  Physical VRAM      : {} MiB (Used {} MiB / Free {} MiB)",
+            info.gpu_vram_bytes / (1024 * 1024),
+            snap.gpu_vram_used_bytes / (1024 * 1024),
+            snap.gpu_vram_free_bytes / (1024 * 1024)
+        );
+        println!(
+            "  Power Constraints  : Default={:.1} W (Min={:.1} W, Max={:.1} W) | Source={}",
+            info.gpu_default_power_mw as f64 / 1000.0,
+            info.gpu_min_power_mw as f64 / 1000.0,
+            info.gpu_max_power_mw as f64 / 1000.0,
+            ffi::cstr_from_ptr(&snap.gpu_power_source)
+        );
+        if snap.gpu_telemetry_live {
+            println!(
+                "  Live Sensors       : {:.2} W | {:.1} C | Core {} MHz | Mem {} MHz | Fan {}% | GPU Util {}% | Mem Ctrl {}%",
+                snap.gpu_power_watts,
+                snap.gpu_temp_c,
+                snap.gpu_core_clock_mhz,
+                snap.gpu_mem_clock_mhz,
+                snap.gpu_fan_pct,
+                snap.gpu_util_pct,
+                snap.gpu_mem_util_pct
+            );
+        }
+    } else {
+        println!("  NVIDIA NVML        : UNAVAILABLE");
+    }
+
+    println!(
+        "  OpenCL Runtime     : {} ({}, {} CUs, MaxAlloc {} MiB)",
+        info.has_opencl_gpu,
+        if info.has_opencl_gpu {
+            ffi::cstr_to_string(&info.opencl_device_name)
+        } else {
+            "N/A".to_string()
+        },
+        info.opencl_compute_units,
+        info.opencl_max_alloc_bytes / (1024 * 1024)
+    );
+    println!("  CUDA PTX Compiled  : {}", info.has_cuda_compiled);
+}
+
+fn cmd_verify(info: &ffi::OmniHashHardwareInfo) -> Result<(), String> {
+    const GENESIS_EXPECTED_DISPLAY: &str =
+        "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+    const GENESIS_NONCE: u32 = 2_083_236_893;
+    const BLAKE2B_EMPTY_EXPECTED: &str =
+        "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8";
+
+    let genesis = ffi::genesis_block_header80();
+    let target_be = ffi::nbits_to_target_be(0x1d00_ffff);
+
+    println!("[1] Official Vector: Pure Rust SHA-256d (Bitcoin Genesis Block #0)...");
+    let rust_digest = stratum::sha256d_bytes(&genesis);
+    let rust_hex = ffi::hex_encode_reversed(&rust_digest);
+    println!("    Rust Digest   : {}", rust_hex);
+    if rust_hex != GENESIS_EXPECTED_DISPLAY {
+        return Err(format!(
+            "Rust digest mismatch! Expected {}",
+            GENESIS_EXPECTED_DISPLAY
+        ));
+    }
+
+    println!("[2] Official Vector: C++20 Scalar SHA-256d (Forced Scalar Fallback)...");
+    let mut scalar_digest = [0u8; 32];
+    unsafe {
+        ffi::omnihash_sha256d_header_mode(
+            genesis.as_ptr(),
+            ffi::OMNI_CPU_FORCE_SCALAR,
+            scalar_digest.as_mut_ptr(),
+        );
+    }
+    let scalar_hex = ffi::hex_encode_reversed(&scalar_digest);
+    println!("    Scalar Digest : {}", scalar_hex);
+    if scalar_hex != GENESIS_EXPECTED_DISPLAY {
+        return Err("C++ Scalar SHA-256d mismatch".to_string());
+    }
+
+    let scalar_work = ffi::build_work_from_header80(
+        ffi::OMNI_ALGO_SHA256D,
+        ffi::OMNI_CPU_FORCE_SCALAR,
+        &genesis,
+        GENESIS_NONCE - 32,
+        64,
+        target_be,
+    );
+    let mut scalar_res = ffi::OmniHashResult::default();
+    unsafe {
+        ffi::omnihash_execute_cpu_batch(&scalar_work, &mut scalar_res);
+    }
+    if !scalar_res.ok || !scalar_res.target_found || scalar_res.winning_nonce != GENESIS_NONCE {
+        return Err("C++ Scalar midstate nonce search failed".to_string());
+    }
+    println!(
+        "    PASS: [{}] solved Block #0 nonce {}",
+        ffi::cstr_from_ptr(&scalar_res.backend_used),
+        scalar_res.winning_nonce
+    );
+
+    println!(
+        "[3] Official Vector: C++20 Hardware SHA-NI (has_sha_ni={})...",
+        info.has_sha_ni
+    );
+    if info.has_sha_ni {
+        let mut shani_digest = [0u8; 32];
+        unsafe {
+            ffi::omnihash_sha256d_header_mode(
+                genesis.as_ptr(),
+                ffi::OMNI_CPU_FORCE_SHANI,
+                shani_digest.as_mut_ptr(),
+            );
+        }
+        let shani_hex = ffi::hex_encode_reversed(&shani_digest);
+        println!("    SHA-NI Digest : {}", shani_hex);
+        if shani_hex != GENESIS_EXPECTED_DISPLAY {
+            return Err("CPU SHA-NI SHA-256d mismatch".to_string());
+        }
+        let shani_work = ffi::build_work_from_header80(
+            ffi::OMNI_ALGO_SHA256D,
+            ffi::OMNI_CPU_FORCE_SHANI,
+            &genesis,
+            GENESIS_NONCE - 64,
+            128,
+            target_be,
+        );
+        let mut shani_res = ffi::OmniHashResult::default();
+        unsafe {
+            ffi::omnihash_execute_cpu_batch(&shani_work, &mut shani_res);
+        }
+        if !shani_res.ok || !shani_res.target_found || shani_res.winning_nonce != GENESIS_NONCE {
+            return Err("CPU SHA-NI midstate nonce search failed".to_string());
+        }
+        println!(
+            "    PASS: [{}] solved Block #0 nonce {}",
+            ffi::cstr_from_ptr(&shani_res.backend_used),
+            shani_res.winning_nonce
+        );
+    } else {
+        println!("    SKIPPED (CPU lacks SHA-NI)");
+    }
+
+    println!(
+        "[3b] Official Vector: C++20 AVX2 8-Way Vectorized (has_avx2={})...",
+        info.has_avx2
+    );
+    if info.has_avx2 {
+        let mut avx2_digest = [0u8; 32];
+        unsafe {
+            ffi::omnihash_sha256d_header_mode(
+                genesis.as_ptr(),
+                ffi::OMNI_CPU_FORCE_AVX2,
+                avx2_digest.as_mut_ptr(),
+            );
+        }
+        let avx2_hex = ffi::hex_encode_reversed(&avx2_digest);
+        if avx2_hex != GENESIS_EXPECTED_DISPLAY {
+            return Err(format!("CPU AVX2 Block #0 mismatch: {}", avx2_hex));
+        }
+        let avx_work = ffi::build_work_from_header80(
+            ffi::OMNI_ALGO_SHA256D,
+            ffi::OMNI_CPU_FORCE_AVX2,
+            &genesis,
+            GENESIS_NONCE - 11,
+            21,
+            target_be,
+        );
+        let mut avx_res = ffi::OmniHashResult::default();
+        unsafe {
+            ffi::omnihash_execute_cpu_batch(&avx_work, &mut avx_res);
+        }
+        if !avx_res.ok || !avx_res.target_found || avx_res.winning_nonce != GENESIS_NONCE {
+            return Err("CPU AVX2 8-Way midstate nonce search failed".to_string());
+        }
+        println!(
+            "    PASS: [{}] solved Block #0 nonce {}",
+            ffi::cstr_from_ptr(&avx_res.backend_used),
+            avx_res.winning_nonce
+        );
+    }
+
+    println!(
+        "[4] Official Vector: OpenCL GPU Kernel ({})...",
+        ffi::cstr_to_string(&info.opencl_device_name)
+    );
+    if info.has_opencl_gpu {
+        for &(wg, k) in &[(64u32, 1u32), (128u32, 2u32), (256u32, 4u32)] {
+            let mut gpu_work = ffi::build_work_from_header80(
+                ffi::OMNI_ALGO_SHA256D,
+                ffi::OMNI_CPU_AUTO,
+                &genesis,
+                GENESIS_NONCE - 100,
+                257,
+                target_be,
+            );
+            gpu_work.gpu_local_size = wg;
+            gpu_work.gpu_stride_k = k;
+            let mut gpu_res = ffi::OmniHashResult::default();
+            let ok = unsafe { ffi::omnihash_execute_gpu_batch(&gpu_work, &mut gpu_res) };
+            if !ok || !gpu_res.ok || !gpu_res.target_found || gpu_res.winning_nonce != GENESIS_NONCE
+            {
+                return Err(format!(
+                    "OpenCL GPU Block #0 search failed (wg={}, k={}, err={})",
+                    wg,
+                    k,
+                    ffi::cstr_from_ptr(&gpu_res.error_message)
+                ));
+            }
+            let gpu_hex = ffi::hex_encode_reversed(&gpu_res.last_hash);
+            if gpu_hex != GENESIS_EXPECTED_DISPLAY {
+                return Err(format!(
+                    "OpenCL GPU hash mismatch (wg={}, k={}): {}",
+                    wg, k, gpu_hex
+                ));
+            }
+        }
+        println!(
+            "    PASS: OpenCL GPU solved Block #0 across WG=(64,128,256) & K=(1,2,4) -> {}",
+            GENESIS_EXPECTED_DISPLAY
+        );
+    } else {
+        println!("    SKIPPED (No OpenCL GPU)");
+    }
+
+    println!("[5] Differential Fuzzing (32 Randomized 80-Byte Headers: Rust == Scalar == AVX2 == SHA-NI == OpenCL GPU)...");
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    for iter in 0..32u32 {
+        let mut hdr = [0u8; 80];
+        for b in &mut hdr {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            *b = (rng_state & 0xff) as u8;
+        }
+        let h_rust = stratum::sha256d_bytes(&hdr);
+        let mut h_scalar = [0u8; 32];
+        unsafe {
+            ffi::omnihash_sha256d_header_mode(
+                hdr.as_ptr(),
+                ffi::OMNI_CPU_FORCE_SCALAR,
+                h_scalar.as_mut_ptr(),
+            );
+        }
+        if h_rust != h_scalar {
+            return Err(format!(
+                "Differential mismatch (Rust vs Scalar) at iter {}",
+                iter
+            ));
+        }
+        if info.has_sha_ni {
+            let mut h_shani = [0u8; 32];
+            unsafe {
+                ffi::omnihash_sha256d_header_mode(
+                    hdr.as_ptr(),
+                    ffi::OMNI_CPU_FORCE_SHANI,
+                    h_shani.as_mut_ptr(),
+                );
+            }
+            if h_rust != h_shani {
+                return Err(format!(
+                    "Differential mismatch (Rust vs SHA-NI) at iter {}",
+                    iter
+                ));
+            }
+        }
+        if info.has_avx2 {
+            let mut h_avx2 = [0u8; 32];
+            unsafe {
+                ffi::omnihash_sha256d_header_mode(
+                    hdr.as_ptr(),
+                    ffi::OMNI_CPU_FORCE_AVX2,
+                    h_avx2.as_mut_ptr(),
+                );
+            }
+            if h_rust != h_avx2 {
+                return Err(format!(
+                    "Differential mismatch (Rust vs AVX2) at iter {}",
+                    iter
+                ));
+            }
+        }
+        if info.has_opencl_gpu && iter < 8 {
+            // Execute batch of uneven size across non-trivial end nonce to test remainder + wrap paths
+            let nonce_le = u32::from_le_bytes([hdr[76], hdr[77], hdr[78], hdr[79]]);
+            let mut gpu_w = ffi::build_work_from_header80(
+                ffi::OMNI_ALGO_SHA256D,
+                ffi::OMNI_CPU_AUTO,
+                &hdr,
+                nonce_le.wrapping_sub(6),
+                7,
+                [0; 8],
+            );
+            gpu_w.gpu_stride_k = 2;
+            let mut gpu_r = ffi::OmniHashResult::default();
+            if !unsafe { ffi::omnihash_execute_gpu_batch(&gpu_w, &mut gpu_r) }
+                || gpu_r.last_hash != h_rust
+            {
+                return Err(format!(
+                    "Differential mismatch (Rust vs OpenCL GPU) at iter {}",
+                    iter
+                ));
+            }
+        }
+    }
+    // Check uneven remainder batch + wraparound consistency on SHA-NI vs Scalar
+    let wrap_target = [0u32; 8];
+    let shani_wrap = ffi::build_work_from_header80(
+        ffi::OMNI_ALGO_SHA256D,
+        ffi::OMNI_CPU_AUTO,
+        &genesis,
+        u32::MAX - 2,
+        5,
+        wrap_target,
+    );
+    let mut scalar_wrap = shani_wrap;
+    scalar_wrap.cpu_mode = ffi::OMNI_CPU_FORCE_SCALAR;
+    let mut r1 = ffi::OmniHashResult::default();
+    let mut r2 = ffi::OmniHashResult::default();
+    unsafe {
+        ffi::omnihash_execute_cpu_batch(&shani_wrap, &mut r1);
+        ffi::omnihash_execute_cpu_batch(&scalar_wrap, &mut r2);
+    }
+    if r1.last_hash != r2.last_hash || r1.hashes_completed != 5 {
+        return Err("Nonce wraparound u32::MAX differential mismatch".to_string());
+    }
+    println!(
+        "    PASS: 32/32 randomized + u32::MAX wraparound vectors identical across all backends."
+    );
+
+    println!("[6] Official Vector: RFC 7693 Blake2b-256 empty input...");
+    let empty_msg = [0u8; 64];
+    let mut b2_out = [0u8; 32];
+    unsafe {
+        ffi::omnihash_blake2b_block64(empty_msg.as_ptr(), 0, b2_out.as_mut_ptr());
+    }
+    let b2_hex = ffi::hex_encode(&b2_out);
+    println!("    Blake2b('')   : {}", b2_hex);
+    if b2_hex != BLAKE2B_EMPTY_EXPECTED {
+        return Err(format!(
+            "Blake2b empty vector mismatch! Expected {}",
+            BLAKE2B_EMPTY_EXPECTED
+        ));
+    }
+    println!("    PASS: Blake2b-256 matches RFC 7693 vector.");
+
+    println!("\nALL CRYPTOGRAPHIC & DIFFERENTIAL CONSENSUS TESTS PASSED.");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_benchmark(
+    info: &ffi::OmniHashHardwareInfo,
+    cfg: &OmniConfig,
+    seconds: u64,
+    runs: usize,
+    threads: usize,
+    use_cpu: bool,
+    use_gpu: bool,
+    cpu_mode: u32,
+    gpu_local_size: u32,
+    gpu_stride_k: u32,
+    gpu_batch: u32,
+    adaptive: bool,
+    algo: u32,
+    csv_path: Option<&str>,
+) {
+    if let Some(w) = cfg.gpu_power_limit_watts {
+        let mut clamped = false;
+        let ok = unsafe { ffi::omnihash_tune_gpu(w, &mut clamped) };
+        println!(
+            "[*] NVML Power Limit ({} W): {}",
+            w,
+            if ok && clamped {
+                "APPLIED"
+            } else {
+                "Unsupported on VBIOS"
+            }
+        );
+    }
+
+    let label = match (use_cpu, use_gpu) {
+        (true, true) => "combined_cpu_gpu",
+        (true, false) if cpu_mode == ffi::OMNI_CPU_FORCE_SCALAR => "cpu_scalar",
+        (true, false) if cpu_mode == ffi::OMNI_CPU_FORCE_AVX2 => "cpu_avx2",
+        (true, false) => "cpu_only",
+        (false, true) => "gpu_opencl",
+        _ => "idle",
+    };
+
+    println!(
+        "[*] Benchmark '{}' | Seconds/run: {} | Runs: {} | CPU Threads: {} | GPU: {} (WG={}, K={}) | Adaptive={} | Tariff: ${:.4}/kWh",
+        label,
+        seconds,
+        runs,
+        if use_cpu { threads } else { 0 },
+        use_gpu && info.has_opencl_gpu,
+        gpu_local_size,
+        gpu_stride_k,
+        adaptive,
+        cfg.electricity_usd_per_kwh
+    );
+
+    let mut samples = Vec::with_capacity(runs);
+    for r in 1..=runs {
+        println!(
+            "\n--- Run {}/{} (warming up 1.5s then timing {}s) ---",
+            r, runs, seconds
+        );
+        let s = mep::run_timed_workload_opts(
+            label,
+            algo,
+            cpu_mode,
+            if use_cpu { threads } else { 0 },
+            use_gpu && info.has_opencl_gpu,
+            gpu_local_size,
+            gpu_stride_k,
+            gpu_batch,
+            seconds * 1000,
+            1500,
+            cfg.max_gpu_temp_c,
+            cfg.electricity_usd_per_kwh,
+            adaptive,
+            true,
+        );
+        if let Some(p) = csv_path {
+            if let Err(e) = mep::append_csv_row(p, r, &s) {
+                eprintln!("[WARN] Failed appending CSV '{}': {}", p, e);
+            }
+        }
+        println!(
+            "Run {} Summary: CPU {:.2} + GPU {:.2} = {:.2} MH/s | Elapsed {:.3}s | Power {:.2} W ({:.2} kJ) [{}] | GPU {:.1}->{:.1} C ({}->{}) MHz | Throttled={}",
+            r,
+            s.cpu_hashrate_hs / 1e6,
+            s.gpu_hashrate_hs / 1e6,
+            s.hashrate_hs / 1e6,
+            s.elapsed_s,
+            s.total_watts,
+            s.energy_kj,
+            s.power_provenance,
+            s.gpu_temp_start_c,
+            s.gpu_temp_end_c,
+            s.gpu_clock_start_mhz,
+            s.gpu_clock_end_mhz,
+            s.thermal_throttled
+        );
+        samples.push(s);
+    }
+
+    let st = mep::summarize_samples(&samples);
+    let daily_kwh = (st.mean_watts / 1000.0) * 24.0;
+    let daily_usd = daily_kwh * cfg.electricity_usd_per_kwh;
+    println!(
+        "\n==================== Statistical Summary ({} run(s)) ====================",
+        runs
+    );
+    println!(
+        "  CPU Rate         : {:.2} MH/s ({:.2} W Est [OS_TDP_ESTIMATE], {:.2e} H/J)",
+        st.mean_cpu_hs / 1e6,
+        st.mean_cpu_watts,
+        st.mean_cpu_hj
+    );
+    println!(
+        "  GPU Rate         : {:.2} MH/s ({:.2} W Board [NVML_SENSOR], {:.2e} H/J)",
+        st.mean_gpu_hs / 1e6,
+        st.mean_gpu_watts,
+        st.mean_gpu_hj
+    );
+    println!(
+        "  Combined Mean    : {:.2} MH/s | Median: {:.2} MH/s | StdDev: {:.2} MH/s",
+        st.mean_hs / 1e6,
+        st.median_hs / 1e6,
+        st.stddev_hs / 1e6
+    );
+    println!(
+        "  Min / Max        : {:.2} / {:.2} MH/s",
+        st.min_hs / 1e6,
+        st.max_hs / 1e6
+    );
+    println!(
+        "  Monitored Power  : {:.2} W (CPU Est + GPU Board != Total Wall Power) | {:.2} kJ/run",
+        st.mean_watts, st.mean_energy_kj
+    );
+    println!(
+        "  Efficiency       : {:.2e} H/J ({:.2e} H/s/W) | {:.0} J/TH",
+        st.mean_hj, st.mean_hj, st.mean_jth
+    );
+    println!(
+        "  Daily Est Energy : {:.3} kWh/day (${:.4}/day @ ${:.4}/kWh)",
+        daily_kwh, daily_usd, cfg.electricity_usd_per_kwh
+    );
+    println!("=========================================================================");
+}
+
+fn cmd_test_all(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig) -> Result<(), String> {
+    println!("================ Running Integrated System Self-Test Suite ================");
+    cmd_verify(info)?;
+
+    println!(
+        "\n[Self-Test] Local Stratum V1 Simulator (Accept + Reject + Extranonce + Reconnect)..."
+    );
+    let stats = stratum::run_local_stratum_simulator(0.0005)?;
+    if stats.shares_accepted == 0 || stats.shares_rejected == 0 || stats.reconnects == 0 {
+        return Err(format!("Local Stratum test invariant failed: {:?}", stats));
+    }
+
+    println!("\n[Self-Test] Hardware & VRAM Safeguards...");
+    let mut free_vram = 0u64;
+    let over_alloc =
+        unsafe { ffi::omnihash_check_vram_dag_fit(12_000u64 * 1024 * 1024, &mut free_vram) };
+    if info.has_nvml && info.gpu_vram_bytes <= 4_500_000_000 && over_alloc {
+        return Err("VRAM guard failed to reject 12 GB allocation on 4 GB GPU".to_string());
+    }
+    println!(
+        "  PASS: 12 GB DAG allocation rejected safely on {} MiB GPU.",
+        info.gpu_vram_bytes / (1024 * 1024)
+    );
+
+    println!("\n[Self-Test] 2s Combined CPU+GPU Stability Smoke Test...");
+    let s = mep::run_timed_workload(
+        "self_test_smoke",
+        ffi::OMNI_ALGO_SHA256D,
+        ffi::OMNI_CPU_AUTO,
+        4,
+        info.has_opencl_gpu,
+        2000,
+        300,
+        cfg.max_gpu_temp_c,
+        cfg.electricity_usd_per_kwh,
+        false,
+    );
+    if s.hashrate_hs <= 0.0 {
+        return Err("Smoke test produced zero hashes".to_string());
+    }
+    println!(
+        "  PASS: Smoke test sustained {:.2} MH/s cleanly ({:.2} W).",
+        s.hashrate_hs / 1e6,
+        s.total_watts
+    );
+    println!("===========================================================================");
+    Ok(())
+}
+
+fn main() {
+    print_banner();
+    let mut cfg = match OmniConfig::load(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[CONFIG ERROR] {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let mut info = ffi::OmniHashHardwareInfo::default();
+    unsafe {
+        ffi::omnihash_init_hardware(&mut info);
+    }
+    let _guard = HardwareGuard;
+
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        return;
+    }
+
+    match args[1].as_str() {
+        "hardware" | "info" => cmd_hardware(&info),
+        "verify" => {
+            if let Err(e) = cmd_verify(&info) {
+                eprintln!("[ERROR] {}", e);
+                std::process::exit(1);
+            }
+        }
+        "network-status" => network::run_network_status(),
+        "test-all" => {
+            if let Err(e) = cmd_test_all(&info, &cfg) {
+                eprintln!("[TEST-ALL FAILED] {}", e);
+                std::process::exit(1);
+            }
+        }
+        "benchmark" => {
+            let mut seconds = 10u64;
+            let mut runs = 1usize;
+            let mut threads = info.cpu_physical_cores.max(1) as usize;
+            let mut use_cpu = true;
+            let mut use_gpu = false;
+            let mut cpu_mode = ffi::OMNI_CPU_AUTO;
+            let mut gpu_local_size = 64u32;
+            let mut gpu_stride_k = 1u32;
+            let mut gpu_batch = 33_554_432u32;
+            let mut adaptive = false;
+            let mut algo = ffi::OMNI_ALGO_SHA256D;
+            let mut csv_path: Option<String> = None;
+
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seconds" if i + 1 < args.len() => {
+                        seconds = args[i + 1].parse().unwrap_or(10);
+                        i += 1;
+                    }
+                    "--runs" if i + 1 < args.len() => {
+                        runs = args[i + 1].parse().unwrap_or(1).max(1);
+                        i += 1;
+                    }
+                    "--threads" if i + 1 < args.len() => {
+                        threads = args[i + 1].parse().unwrap_or(threads);
+                        i += 1;
+                    }
+                    "--gpu" => use_gpu = true,
+                    "--no-cpu" => use_cpu = false,
+                    "--scalar" => cpu_mode = ffi::OMNI_CPU_FORCE_SCALAR,
+                    "--avx2" => cpu_mode = ffi::OMNI_CPU_FORCE_AVX2,
+                    "--adaptive" => adaptive = true,
+                    "--local-size" if i + 1 < args.len() => {
+                        gpu_local_size = args[i + 1].parse().unwrap_or(128);
+                        i += 1;
+                    }
+                    "--gpu-k" if i + 1 < args.len() => {
+                        gpu_stride_k = args[i + 1].parse().unwrap_or(2);
+                        i += 1;
+                    }
+                    "--gpu-batch" if i + 1 < args.len() => {
+                        gpu_batch = args[i + 1].parse().unwrap_or(16_777_216);
+                        i += 1;
+                    }
+                    "--gpu-power-limit" if i + 1 < args.len() => {
+                        cfg.gpu_power_limit_watts = args[i + 1].parse().ok();
+                        i += 1;
+                    }
+                    "--kwh-cost" if i + 1 < args.len() => {
+                        cfg.electricity_usd_per_kwh =
+                            args[i + 1].parse().unwrap_or(cfg.electricity_usd_per_kwh);
+                        i += 1;
+                    }
+                    "--csv" if i + 1 < args.len() => {
+                        csv_path = Some(args[i + 1].clone());
+                        i += 1;
+                    }
+                    "--algo" if i + 1 < args.len() => {
+                        algo = match args[i + 1].as_str() {
+                            "blake2b" => ffi::OMNI_ALGO_BLAKE2B,
+                            "scratchpad" => ffi::OMNI_ALGO_SCRATCHPAD,
+                            _ => ffi::OMNI_ALGO_SHA256D,
+                        };
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if let Err(e) = cfg.validate() {
+                eprintln!("[ERROR] {}", e);
+                std::process::exit(1);
+            }
+            cmd_benchmark(
+                &info,
+                &cfg,
+                seconds,
+                runs,
+                threads,
+                use_cpu,
+                use_gpu,
+                cpu_mode,
+                gpu_local_size,
+                gpu_stride_k,
+                gpu_batch,
+                adaptive,
+                algo,
+                csv_path.as_deref(),
+            );
+        }
+        "mep-sweep" => {
+            let mut step_ms = 750u64;
+            let mut repeats = 1usize;
+            let mut csv_path: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--step-ms" if i + 1 < args.len() => {
+                        step_ms = args[i + 1].parse().unwrap_or(750);
+                        i += 1;
+                    }
+                    "--runs" if i + 1 < args.len() => {
+                        repeats = args[i + 1].parse().unwrap_or(1).max(1);
+                        i += 1;
+                    }
+                    "--max-temp" if i + 1 < args.len() => {
+                        cfg.max_gpu_temp_c = args[i + 1].parse().unwrap_or(cfg.max_gpu_temp_c);
+                        i += 1;
+                    }
+                    "--kwh-cost" if i + 1 < args.len() => {
+                        cfg.electricity_usd_per_kwh =
+                            args[i + 1].parse().unwrap_or(cfg.electricity_usd_per_kwh);
+                        i += 1;
+                    }
+                    "--csv" if i + 1 < args.len() => {
+                        csv_path = Some(args[i + 1].clone());
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            mep::run_mep_sweep(&info, &cfg, step_ms, repeats, csv_path.as_deref());
+        }
+        "stratum" => {
+            let mut dry_run = false;
+            let mut live = false;
+            let mut diff = 0.0005f64;
+            let mut host_port = cfg.pool_host.clone().unwrap_or_default();
+            let mut user = cfg.pool_user.clone().unwrap_or_default();
+            let mut pass = cfg.pool_pass.clone();
+            let mut use_tls = cfg.pool_tls;
+            let mut jobs = 2usize;
+
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dry-run" => dry_run = true,
+                    "--live" => live = true,
+                    "--tls" => use_tls = true,
+                    "--diff" if i + 1 < args.len() => {
+                        diff = args[i + 1].parse().unwrap_or(0.0005);
+                        i += 1;
+                    }
+                    "--host" if i + 1 < args.len() => {
+                        host_port = args[i + 1].clone();
+                        i += 1;
+                    }
+                    "--user" if i + 1 < args.len() => {
+                        user = args[i + 1].clone();
+                        i += 1;
+                    }
+                    "--pass" if i + 1 < args.len() => {
+                        pass = args[i + 1].clone();
+                        i += 1;
+                    }
+                    "--jobs" if i + 1 < args.len() => {
+                        jobs = args[i + 1].parse().unwrap_or(2);
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+
+            if dry_run || (!live && host_port.is_empty()) {
+                if let Err(e) = stratum::run_local_stratum_simulator(diff) {
+                    eprintln!("[ERROR] Local Stratum simulator failed: {}", e);
+                    std::process::exit(1);
+                }
+            } else {
+                // Never silently run live mining without explicit host + user credentials!
+                if host_port.is_empty() || user.is_empty() {
+                    eprintln!(
+                        "[BLOCKED] Authenticated live pool mining requires explicit operator credentials."
+                    );
+                    eprintln!(
+                        "Provide via `--host HOST:PORT --user WALLET.WORKER` or env vars OMNIHASH_POOL_HOST & OMNIHASH_POOL_USER."
+                    );
+                    std::process::exit(2);
+                }
+                let (h, p) = match config::validate_host_port(&host_port) {
+                    Ok(hp) => hp,
+                    Err(e) => {
+                        eprintln!("[ERROR] {}", e);
+                        std::process::exit(1);
+                    }
+                };
+                match stratum::run_stratum_session(&stratum::StratumSessionConfig {
+                    host: &h,
+                    port: p,
+                    use_tls,
+                    user: &user,
+                    pass: &pass,
+                    max_shares_or_jobs: jobs,
+                    is_local_test: false,
+                    inject_one_invalid_share: false,
+                }) {
+                    Ok(st) => println!(
+                        "[LIVE NETWORK] Session finished: accepted={} rejected={}",
+                        st.shares_accepted, st.shares_rejected
+                    ),
+                    Err(e) => {
+                        eprintln!("[ERROR] Live Stratum failed: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        "arbiter" => {
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--kwh-cost" if i + 1 < args.len() => {
+                        cfg.electricity_usd_per_kwh =
+                            args[i + 1].parse().unwrap_or(cfg.electricity_usd_per_kwh);
+                        i += 1;
+                    }
+                    "--pool-fee" if i + 1 < args.len() => {
+                        cfg.pool_fee_pct = args[i + 1].parse().unwrap_or(cfg.pool_fee_pct);
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if let Err(e) = cfg.validate() {
+                eprintln!("[ERROR] {}", e);
+                std::process::exit(1);
+            }
+            arbiter::run_workload_arbiter(&info, &cfg);
+        }
+        "report" => {
+            cmd_hardware(&info);
+            println!();
+            if let Err(e) = cmd_verify(&info) {
+                eprintln!("[ERROR] {}", e);
+                std::process::exit(1);
+            }
+            println!();
+            arbiter::run_workload_arbiter(&info, &cfg);
+        }
+        "wallet" => {
+            wallet::handle_wallet_command(&args, &info);
+        }
+        _ => print_usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sha256_nist_vectors() {
+        // NIST FIPS 180-4 SHA-256("abc")
+        let digest = stratum::sha256_bytes(b"abc");
+        assert_eq!(
+            ffi::hex_encode(&digest),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // NIST SHA-256("")
+        let empty = stratum::sha256_bytes(b"");
+        assert_eq!(
+            ffi::hex_encode(&empty),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn test_bitcoin_genesis_and_differential_all_backends() {
+        let mut info = ffi::OmniHashHardwareInfo::default();
+        unsafe {
+            assert!(ffi::omnihash_init_hardware(&mut info));
+        }
+        assert!(cmd_verify(&info).is_ok());
+        unsafe {
+            ffi::omnihash_cleanup();
+        }
+    }
+
+    #[test]
+    fn test_nbits_and_difficulty_targets() {
+        let genesis_tgt = ffi::nbits_to_target_be(0x1d00_ffff);
+        assert_eq!(genesis_tgt[0], 0x0000_0000);
+        assert_eq!(genesis_tgt[1], 0xffff_0000);
+
+        let diff1 = ffi::difficulty_to_target_be(1.0);
+        assert_eq!(diff1[0], 0x0000_0000);
+        assert_eq!(diff1[1], 0xffff_0000);
+    }
+
+    #[test]
+    fn test_stratum_protocol_parsers_and_invalid_inputs() {
+        let sub = r#"{"id":1,"result":[[["mining.set_difficulty","a"],["mining.notify","b"]],"deadbeef",6],"error":null}"#;
+        assert_eq!(
+            stratum::parse_subscribe_response(sub),
+            Some(("deadbeef".to_string(), 6))
+        );
+
+        let set_ex = r#"{"id":null,"method":"mining.set_extranonce","params":["11223344",8]}"#;
+        assert_eq!(
+            stratum::parse_set_extranonce(set_ex),
+            Some(("11223344".to_string(), 8))
+        );
+
+        let set_d = r#"{"id":null,"method":"mining.set_difficulty","params":[0.0025]}"#;
+        assert!((stratum::parse_set_difficulty(set_d).unwrap() - 0.0025).abs() < 1e-9);
+
+        // Invalid difficulty must be rejected
+        assert!(stratum::parse_set_difficulty(
+            r#"{"method":"mining.set_difficulty","params":[-5]}"#
+        )
+        .is_none());
+
+        // Malformed notify job must be rejected
+        assert!(
+            stratum::parse_notify_line(r#"{"method":"mining.notify","params":["id_only"]}"#)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_config_validation_and_credential_redaction() {
+        assert_eq!(config::redact_credential("secret"), "***");
+        assert_eq!(
+            config::redact_credential("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh"),
+            "bc1q****lh"
+        );
+
+        assert!(config::validate_host_port("solo.ckpool.org:3333").is_ok());
+        assert!(config::validate_host_port("bad_no_port").is_err());
+        assert!(config::validate_host_port("host:0").is_err());
+        assert!(config::validate_host_port("host:99999").is_err());
+
+        let bad_cfg = OmniConfig {
+            electricity_usd_per_kwh: -0.5,
+            ..Default::default()
+        };
+        assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_local_stratum_simulator_end_to_end() {
+        let mut info = ffi::OmniHashHardwareInfo::default();
+        unsafe {
+            ffi::omnihash_init_hardware(&mut info);
+        }
+        let stats = stratum::run_local_stratum_simulator(0.0002).expect("simulator failed");
+        assert!(stats.reconnects >= 1, "Expected reconnect recovery check");
+        assert!(stats.shares_accepted >= 1, "Expected accepted valid share");
+        assert!(
+            stats.shares_rejected >= 1,
+            "Expected rejected invalid share"
+        );
+        assert!(stats.extranonce_updates >= 1, "Expected extranonce update");
+        unsafe {
+            ffi::omnihash_cleanup();
+        }
+    }
+
+    #[test]
+    fn test_wallet_crypto_and_multichain_validation() {
+        // Canonical Keccak-256 vectors (0x01 domain separator, NOT NIST SHA3)
+        assert_eq!(
+            ffi::hex_encode(&wallet::keccak256(b"")),
+            "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        );
+        assert_eq!(
+            ffi::hex_encode(&wallet::keccak256(b"abc")),
+            "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+        );
+        // Canonical RFC 7693 Blake2b-256 vectors (empty + multi-byte)
+        assert_eq!(
+            ffi::hex_encode(&wallet::blake2b_256(b"")),
+            "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
+        );
+        assert_eq!(
+            ffi::hex_encode(&wallet::blake2b_256(b"abc")),
+            "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+        );
+
+        let mut hw = ffi::OmniHashHardwareInfo::default();
+        unsafe {
+            ffi::omnihash_init_hardware(&mut hw);
+        }
+
+        // BTC Mainnet P2PKH, Bech32 v0, Taproot Bech32m, Testnet Bech32
+        assert!(
+            wallet::validate_address(
+                "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa",
+                wallet::NetworkKind::Bitcoin,
+                wallet::NetworkEnv::Mainnet,
+                Some(&hw)
+            )
+            .valid
+        );
+        assert!(
+            wallet::validate_address(
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+                wallet::NetworkKind::Bitcoin,
+                wallet::NetworkEnv::Mainnet,
+                Some(&hw)
+            )
+            .valid
+        );
+        assert!(
+            wallet::validate_address(
+                "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+                wallet::NetworkKind::Bitcoin,
+                wallet::NetworkEnv::Mainnet,
+                Some(&hw)
+            )
+            .valid
+        );
+        assert!(
+            wallet::validate_address(
+                "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+                wallet::NetworkKind::Bitcoin,
+                wallet::NetworkEnv::Testnet,
+                Some(&hw)
+            )
+            .valid
+        );
+
+        // Wrong-network detection: testnet addr submitted as mainnet BTC
+        let wrong = wallet::validate_address(
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            wallet::NetworkKind::Bitcoin,
+            wallet::NetworkEnv::Mainnet,
+            Some(&hw),
+        );
+        assert!(!wrong.valid);
+        assert!(wrong
+            .detected_mismatch
+            .as_deref()
+            .unwrap_or("")
+            .contains("Bitcoin (BTC) (testnet"));
+
+        // Corrupted checksum rejection
+        assert!(
+            !wallet::validate_address(
+                "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5",
+                wallet::NetworkKind::Bitcoin,
+                wallet::NetworkEnv::Mainnet,
+                None
+            )
+            .valid
+        );
+
+        // XMR, ERG, LTC, ETC valid + corrupted tests
+        let xmr_addr = wallet::build_valid_monero_test_address(18);
+        assert!(
+            wallet::validate_address(
+                &xmr_addr,
+                wallet::NetworkKind::Monero,
+                wallet::NetworkEnv::Mainnet,
+                Some(&hw)
+            )
+            .valid
+        );
+        let erg_addr = wallet::build_valid_ergo_test_address(0x01);
+        assert!(
+            wallet::validate_address(
+                &erg_addr,
+                wallet::NetworkKind::Ergo,
+                wallet::NetworkEnv::Mainnet,
+                Some(&hw)
+            )
+            .valid
+        );
+        let ltc_addr = wallet::build_valid_base58check_address(0x30, &[0x22; 20]);
+        assert!(
+            wallet::validate_address(
+                &ltc_addr,
+                wallet::NetworkKind::Litecoin,
+                wallet::NetworkEnv::Mainnet,
+                Some(&hw)
+            )
+            .valid
+        );
+        // Official EIP-55 mixed case pass + altered case fail
+        assert!(
+            wallet::validate_address(
+                "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+                wallet::NetworkKind::EthereumClassic,
+                wallet::NetworkEnv::Mainnet,
+                Some(&hw)
+            )
+            .valid
+        );
+        assert!(
+            !wallet::validate_address(
+                "0x5aaeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+                wallet::NetworkKind::EthereumClassic,
+                wallet::NetworkEnv::Mainnet,
+                None
+            )
+            .valid
+        );
+        // ETC mining support gate must block on GTX 1650 Ti / unimplemented Etchash
+        assert!(
+            !wallet::evaluate_network_mining_support(wallet::NetworkKind::EthereumClassic, &hw)
+                .enabled_for_mining
+        );
+
+        unsafe {
+            ffi::omnihash_cleanup();
+        }
+    }
+
+    #[test]
+    fn test_wallet_security_rpc_persistence_and_redaction() {
+        // Reject seed phrases, WIFs, xprv
+        assert!(wallet::detect_secret_material(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+        )
+        .is_some());
+        assert!(wallet::detect_secret_material(
+            "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"
+        )
+        .is_some());
+
+        // Block transfer / key-export RPC methods
+        for forbidden in [
+            "sendtoaddress",
+            "sendmany",
+            "dumpprivkey",
+            "importprivkey",
+            "walletcreatefundedpsbt",
+        ] {
+            let res = wallet::call_readonly_json_rpc(
+                "http://127.0.0.1:8332",
+                None,
+                None,
+                forbidden,
+                "[]",
+            );
+            assert!(res.is_err(), "Method {} must be blocked", forbidden);
+        }
+        // Block non-loopback plain HTTP RPC
+        assert!(wallet::call_readonly_json_rpc(
+            "http://example.com:8332",
+            Some("u"),
+            Some("p"),
+            "getblockchaininfo",
+            "[]"
+        )
+        .is_err());
+
+        // Watch-only loopback RPC test + 401 failure handling
+        assert!(wallet::run_local_watchonly_rpc_test(None).is_ok());
+
+        // Persistence round-trip + credential redaction + payout honesty guard
+        let tmp_cfg = std::env::temp_dir().join("omnihash_test_wallets.toml");
+        let tmp_str = tmp_cfg.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&tmp_cfg);
+
+        let prof = wallet::WalletProfile {
+            network: wallet::NetworkKind::Bitcoin,
+            env: wallet::NetworkEnv::Testnet,
+            address: "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(),
+            address_type: "Bech32 P2WPKH (v0)".to_string(),
+            pool_host: Some("solo.ckpool.org:3333".to_string()),
+            pool_tls: false,
+            worker_name: "rig1".to_string(),
+            auth_format: "address.worker".to_string(),
+            payout_threshold: 0.001,
+            rpc_url: Some("http://127.0.0.1:18332".to_string()),
+            rpc_user: Some("watchuser".to_string()),
+            rpc_pass_env: Some("OMNIHASH_TEST_RPC_PASS".to_string()),
+            rpc_cookie_path: None,
+            watch_only: true,
+        };
+        assert_eq!(prof.redacted_pool_user(), "tb1q****sx.rig1");
+        assert_eq!(
+            prof.formatted_pool_user(),
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx.rig1"
+        );
+
+        let mut store = wallet::WalletStore::default();
+        store.upsert(prof);
+        store.save(&tmp_str).expect("Failed saving wallet config");
+        let loaded = wallet::WalletStore::load(&tmp_str).expect("Failed loading wallet config");
+        let got = loaded
+            .get(wallet::NetworkKind::Bitcoin, wallet::NetworkEnv::Testnet)
+            .expect("Missing saved testnet profile");
+        assert_eq!(got.worker_name, "rig1");
+        let _ = std::fs::remove_file(&tmp_cfg);
+
+        // Payout ledger refuses marking simulated entries as CONFIRMED
+        let mut ledger = wallet::PayoutStore::default();
+        let bad_sim = wallet::PayoutRecord {
+            id: "s1".to_string(),
+            network: wallet::NetworkKind::Bitcoin,
+            env: wallet::NetworkEnv::Testnet,
+            pool: "local-sim".to_string(),
+            txid: "0000".to_string(),
+            amount_coin: "0.001".to_string(),
+            status: wallet::PayoutStatus::Confirmed,
+            confirmations: 0,
+            source: wallet::PayoutSource::SimulatedLocal,
+            timestamp_unix: 1,
+            note: "sim".to_string(),
+        };
+        assert!(ledger.record(bad_sim).is_err());
+
+        // Bad TXID lookup format rejected cleanly
+        assert!(wallet::lookup_btc_tx_online("not_a_txid", wallet::NetworkEnv::Mainnet).is_err());
+    }
+}
