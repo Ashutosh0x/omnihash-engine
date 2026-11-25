@@ -40,6 +40,24 @@
 
 ---
 
+## Multi-Coin Live Network Hashrates, Supply Remaining & Measured Benchmarks
+
+> **Live RPC & Local Wallet Balance Audit (`omnihash-engine` Localhost Scan):**
+> - **Localhost RPC Daemons (`bitcoind:8332/18332`, `litecoind:9332`, `monerod:18081`, `monero-wallet-rpc:18082`):** All 8 standard ports `NOT LISTENING (Offline)` on this workstation.
+> - **Watch-Only Wallet Profiles & Pool Accounting (`wallet status` / `wallet monero rewards`):** `0` profiles saved (`omnihash_wallets.toml` / `omnihash_xmr_wallet.toml` unconfigured); confirmed RPC balance **N/A**, local unpaid accounting **`0.000000000000 XMR`** *(0 hashes mined on live pools)*.
+> - **Live BTC RPC/HTTPS Telemetry (`network-status`):** Block Height **`977,545`**, Difficulty **`1.348e14` (`134.82 T`)**, Network Hashrate **`931.60 EH/s`**, Spot Price **`$59,707.93 USD`**.
+
+| Coin | Network & Ticker | Consensus / Algorithm | OmniHash Measured Hashrate (`Ryzen 5 4600H` + `GTX 1650 Ti`) | Ongoing Global Network Hashrate | Max Supply Cap | Circulating Supply | Remaining Supply Left to Mine | Solo Economics / Status (`$0.12/kWh`) |
+| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| <img src="assets/icons/btc.svg" width="24" height="24" alt="BTC" /> | **Bitcoin (`BTC`)** | `SHA-256d` (PoW) | **`560.98 MH/s`** GPU Efficiency (`28.7 W`, `1.95e7 H/J`)<br>**`670.09 MH/s`** `6T+GPU` · **`735.17 MH/s`** GPU Cool · **`727.25 MH/s`** Co-Exec | **`931.60 EH/s`**<br>*(Diff `1.348e14`, Blk `977,545`)* | `21,000,000 BTC` | `~20.11M BTC` *(~95.8%)* | **`~882.7k – 892k BTC`** *(`3.125 BTC/blk`)* | **~2.8×10⁷ yrs** solo block · `~3,000–5,500×` below ASIC break-even |
+| <img src="assets/icons/xmr.svg" width="24" height="24" alt="XMR" /> | **Monero (`XMR`)** | `RandomX v1` (CPU PoW) | **`1,135.56 H/s`** Fast `6T` (`32.7 W`, `34.74 H/W`) · **`1,197.17 H/s`** Peak<br>**`1,068.94 H/s`** Co-Exec · **`436.54 H/s`** Light `12T` · **`12.50 H/s`** Interp | **`~6.44 – 6.60 GH/s`**<br>*(Diff `~770–776 G`, ~`$500`)* | **∞ (No Cap)** *(Tail Emission)* | `~18.82M XMR` | **Unlimited** *(`0.60 XMR` / ~2 min = `432 XMR/day`)* | `0.0000754 XMR/day` (`$0.038`) vs `$0.094` elec = **`-$0.0564/day`** (`<=$0.048/kWh` break-even) |
+| <img src="assets/icons/ltc.svg" width="24" height="24" alt="LTC" /> | **Litecoin (`LTC`)** | `Scrypt-1024-1-1` (PoW) | **`16.20–16.23 kH/s`** GPU (`29.8 W`, `543 H/J`)<br>**`12.27–15.40 kH/s`** CPU `6T` · **`~30.1 kH/s`** Combined | **`~2.5 – 2.7 PH/s`**<br>*(Merge-mined w/ DOGE)* | `84,000,000 LTC` | `~77.8M LTC` *(~92.6%)* | **`~6.2M LTC`** *(Halving schedule)* | Non-competitive vs industrial Scrypt ASICs (`GH/s` class) |
+| <img src="assets/icons/eth.svg" width="24" height="24" alt="ETH" /> | **Ethereum (`ETH`)** | **Proof-of-Stake** *(PoW Retired Sept 2022)* | **Not Mineable** (`0 H/s` PoW — The Merge retired Ethash PoW) | **`0 H/s` PoW**<br>*(Validator Staking Only)* | **No Hard Cap** *(Staking + EIP-1559 burn)* | `~122.25M ETH` | **PoW Retired** *(Continuous validator issuance minus burn)* | CPU/GPU PoW permanently impossible post-Merge |
+| <img src="assets/icons/etc.svg" width="24" height="24" alt="ETC" /> | **Ethereum Classic (`ETC`)** | `Etchash` (GPU PoW) | **Blocked / Unimplemented** *(Free VRAM `3.54 GiB` < `~3.95 GiB` DAG)* | **`~175 – 180 TH/s`** | `210,700,000 ETC` | `~159.1M ETC` *(~75.5%)* | **`~51.6M ETC`** *(`5M20` `-20%` per 5M blks)* | DAG exceeds GTX 1650 Ti 4 GiB usable Windows VRAM |
+| <img src="assets/icons/erg.svg" width="24" height="24" alt="ERG" /> | **Ergo (`ERG`)** | `Autolykos2` (GPU PoW) | **Wallet-Only** *(`4 GiB` VRAM fits ~2.7 GB DAG; kernel not implemented)* | **`~540 – 610 GH/s`** | `97,739,924 ERG` | `~83.5M ERG` *(~85.5%)* | **`~14.2M ERG`** *(Extended emission to ~2057)* | Address codec verified; mining omitted until kernel added |
+
+---
+
 ## Measured Performance & Benchmark Tables (`AMD Ryzen 5 4600H` + `GTX 1650 Ti 4 GiB`, Windows)
 
 ### 1. Cross-Version Progression (`v0.1.0` -> `v0.3.1`, Non-Regressed `v0.1.0` Baseline)

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Ethereum Classic (ETC)">
+  <circle cx="32" cy="32" r="30" fill="#328332"/>
+  <polygon fill="#FFFFFF" points="32,10 18.5,29.5 32,23.5 45.5,29.5"/>
+  <polygon fill="#C8F7C5" points="32,39.5 18.5,31.8 32,37 45.5,31.8"/>
+  <polygon fill="#FFFFFF" points="32,54 18.5,34.8 32,43 45.5,34.8"/>
+</svg>

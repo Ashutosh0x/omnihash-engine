@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Monero (XMR)">
+  <circle cx="32" cy="32" r="30" fill="#4C4C4C"/>
+  <path fill="#FF6600" d="M32 2A30 30 0 0 0 3.7 42h9.8V17.4L32 35.9l18.5-18.5V42h9.8A30 30 0 0 0 32 2z"/>
+  <path fill="#FFFFFF" d="M32 35.9L13.5 17.4V42H3.7c.7 2 1.7 4 2.9 5.7H20V30.1l12 12 12-12v17.6h13.4c1.2-1.7 2.2-3.7 2.9-5.7h-9.8V17.4L32 35.9z"/>
+</svg>

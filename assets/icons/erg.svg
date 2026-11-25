@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Ergo (ERG)">
+  <circle cx="32" cy="32" r="30" fill="#181818" stroke="#FF5722" stroke-width="2.5"/>
+  <polygon fill="none" stroke="#FFFFFF" stroke-width="2.6" points="32,10 51,21 51,43 32,54 13,43 13,21"/>
+  <path fill="#FFFFFF" d="M23.5 22h17v4.2H29.4l7.6 5.8-7.6 5.8h11.1V42h-17v-3.5l8.3-6.5-8.3-6.5V22z"/>
+</svg>
