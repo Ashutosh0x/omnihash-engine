@@ -38,24 +38,56 @@
 
 ---
 
-## Measured Performance (`AMD Ryzen 5 4600H` + `GTX 1650 Ti 4 GiB`, Windows)
+## Measured Performance & Benchmark Tables (`AMD Ryzen 5 4600H` + `GTX 1650 Ti 4 GiB`, Windows)
 
-All gains below are measured against the **non-regressed `v0.1.0` baseline** as well as `v0.2.0` (noting `v0.2.0` had a Windows SMT affinity regression on CPU `6T`):
+### 1. Cross-Version Progression (`v0.1.0` -> `v0.3.1`, Non-Regressed `v0.1.0` Baseline)
 
-| Profile / Workload | `v0.1.0` Baseline | `v0.2.0` | `v0.3.0` (`~28.5 W` EC) | `v0.3.1` (`~28.7 W` Steady) | Gain vs `v0.1.0` |
+All percentage gains compare against the non-regressed `v0.1.0` baseline alongside `v0.2.0` (noting `v0.2.0` suffered an SMT core-collision regression to `45.17 MH/s` on CPU):
+
+| Profile / Workload | `v0.1.0` Baseline | `v0.2.0` | `v0.3.0` (`~28.5 W` EC) | `v0.3.1` (`~28.7 W` Steady) | Net Gain vs `v0.1.0` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`EFFICIENCY` (GPU-Only `WG=32`)** | `274.86 MH/s` | `380.52 MH/s` (`28.16 W`) | `543.53–573.49 MH/s` | **`560.98 MH/s`** @ `28.74 W` (**`1.952e7 H/J`**) | **`+104.1%` (`1.83×` more H/J than Combined)** |
 | **`PERFORMANCE` (`6T + GPU`, Sustained)** | `338.72 MH/s` | `354.50 MH/s` (`70.85 W`) | `654.51 MH/s` (`62.79 W`) | **`670.09 MH/s`** (`StdDev 0.02`, `62.64 W`, `1.07e7 H/J`) | **`+97.8%` (`~2.0×`)** |
-| **`CPU-Only` (`6T` Physical Cores)** | `63.87 MH/s` | `45.17 MH/s` *(regressed)* | `108.30–126.81 MH/s` | **`141.88 MH/s`** mean (`145.51` peak @ `29.5 W`, `4.80e6 H/J`) | **`+70% – +122%`** |
-| **Interleaved `WG=32` vs `WG=64` (`A/B × 4`)** | — | — | — | `560.98` vs `559.41 MH/s` (**`+1.57 MH/s`**, `95% CI [+0.31, +2.82]`) | Thermal bias removed |
-| **Litecoin `Scrypt-1024-1-1` (`LTC`)** | Not Impl. | Not Impl. | Not Impl. | **`16.2 kH/s` GPU** (`29.8 W`) + **`13.8 kH/s` CPU `6T`** | Real `RFC 7914` PoW |
-| **`stress-max` (All 12T CPU + GPU, `90.4s`)** | — | — | — | `512.5` GPU BTC + `50.5` CPU BTC + `6.87 kH` LTC + `166.0 kH` L3 (`67 °C` max, `0` crashes) | Full thermal validation |
-| **15-Minute Stability (`900.1s`, `v0.3.0`)** | — | — | `626.88 MH/s` (`650.95` Epochs 1–858) | Clean completion (`exit 0`, auto-recovered from 28s OS idle dip) | — |
+| **`CPU-Only` (`6T` Physical Cores)** | `63.87 MH/s` | `45.17 MH/s` *(SMT regressed)* | `108.30–126.81 MH/s` | **`141.88 MH/s`** mean (`145.51` peak @ `29.5 W`, `4.80e6 H/J`) | **`+70% – +122%`** (`+11.9%` from R60–61 exit) |
+| **Cool Boost Burst Window (`~49 W` GPU)** | — | — | `775.61 MH/s` (60s×3, `818.14` 5s) | Cool boost window preserved | `~49 W` pre-EC thermal clamp |
+| **15-Minute Stability (`900.1s`, `v0.3.0`)** | — | — | `626.88 MH/s` (`650.95` Epochs 1–858) | Clean `exit 0`, auto-recovered from 28s OS idle dip | Peak `72.0 °C`, `0` crashes |
+
+### 2. Latest `v0.3.1` Controlled Experiments ([V031_EXPERIMENTS.csv](reports/V031_EXPERIMENTS.csv) & [V031_AB_WG32_VS_64.csv](reports/V031_AB_WG32_VS_64.csv))
+
+| Experiment | Config | Measured Throughput | Mean Power & Efficiency | Statistical / Engineering Note |
+| :--- | :--- | :--- | :--- | :--- |
+| **CPU R60–61 Early Exit (`10s × 3`)** | `6T` SHA-NI x2 (`CPU-only`) | `137.63`, `142.48`, **`145.51 MH/s`** | `29.53 W` Est (`4.80e6 H/J`, `5.23e6` peak) | Mean **`141.88 MH/s` (`StdDev 3.98`)** |
+| **Interleaved `A/B/A/B` (`4 pairs × 15s`)** | `WG=32` vs `WG=64` (`GPU-only`) | **`560.98`** vs `559.41 MH/s` | `28.74 W` vs `28.76 W` (`1.952e7` vs `1.945e7 H/J`) | **`+1.57 MH/s` (`+0.28%`), `95% CI [+0.31, +2.82]`** |
+| **Core Contention (`15s × 2`)** | `5T + GPU` (`WG=32, clFlush`) | `642.88`, `636.49 MH/s` | `63.12 W` (`1.01e7 H/J`) | Mean `639.68 MH/s` (losing 1 core hurts) |
+| **Core Contention + Yield (`15s × 2`)** | `6T + GPU` (`WG=32, clFlush` + SMT-11) | `670.08`, **`670.11 MH/s`** | `62.64 W` (`1.07e7 H/J`, GPU `1.94e7 H/J`) | Mean **`670.09 MH/s` (`StdDev 0.02`, `0` throttle)** |
+| **Litecoin `Scrypt-1024-1-1` (`GPU`)** | `GTX 1650 Ti` OpenCL (`WG=32`) | `16.20`, `16.23 kH/s` | `29.84 W` (`543.4 H/J`) | Consensus `RFC 7914` + Block #0 verified |
+| **Litecoin `Scrypt-1024-1-1` (`CPU 6T`)** | `Ryzen 5 4600H` `6T` | `12.27`, `15.40 kH/s` | `37.09 W` Est (`373 H/J`, `309–447` range) | Combined CPU+GPU `~30.1 kH/s` |
+
+### 3. Full-System Simultaneous `stress-max` Test (`90.42 s`, GPU + All 12 CPU Threads, [V031_MAX_STRESS.csv](reports/V031_MAX_STRESS.csv))
+
+| Concurrent Stream | Assignment | Consensus Status | Sustained Rate (`90.42s`) | System & Thermal Observations |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Bitcoin `SHA-256d`** | **GPU OpenCL `W16` (`WG=32, 32M`)** | **Real PoW** | **`512.48 MH/s`** | `28.4 W` mean `NVML_SENSOR`, `1335–1455 MHz` |
+| **2. Bitcoin `SHA-256d`** | **CPU `4T` (`SHA-NI x2`)** | **Real PoW** | **`50.54 MH/s`** | Shares `45.0 W` package TDP & SMT siblings |
+| **3. Litecoin `Scrypt-1024-1-1`** | **CPU `4T` (`128 KiB` ROMix)** | **Real PoW (`RFC 7914`)** | **`6.87 kH/s`** | Concurrent L1/L2 cache & scratchpad stress |
+| **4. `2 MiB` L3 Scratchpad + `Blake2b`** | **CPU `4T` (`8 MiB` total working set)** | **Synthetic Stress (`NOT RandomX`)** | **`165.96 kH/s`** | Hammers Zen 2 L3 & DDR4 bus (`76–78%` RAM) |
+| **Overall Hardware Safety** | All 6P/12L CPU (`100%`) + GPU | `0` errors / TDR resets | **`73.4 W` mean (`74.5 W` peak)** | Peak **`67.0 °C`**, End **`66.0 °C`**, `0` thermal backoffs |
+
+### 4. Verification & Build Quality Matrix
+
+| Check / Suite | Scope | Latest Result |
+| :--- | :--- | :--- |
+| **CMake `/W4` Native Build** | `cpu_engine.cpp`, `gpu_opencl.cpp`, `telemetry.cpp`, `net_tls.cpp`, `scrypt.hpp` | **PASS (`0` warnings, `EXIT=0`)** |
+| **Rust `fmt` & `clippy`** | `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` | **PASS (`0` warnings, `EXIT=0`)** |
+| **Rust Unit + Fuzz + Integration Tests** | `cargo test --all` (NIST SHA-256, `500+` parser fuzz, Stratum sim, wallet) | **PASS (`9/9` unit + `4/4` integration)** |
+| **Cryptographic Verify (`verify`)** | BTC Block #0 (5 backends), 32 random, `u32::MAX` wrap, `Blake2b`, `RFC 7914` Scrypt, LTC Block #0 | **PASS (`EXIT=0`, CPU == GPU Scrypt)** |
+| **Module 17 Wallet Suite (`wallet test`)** | Address codecs, wrong-net reject, secret/RPC blocks, HTTP 401, live Hal Finney TX (`--live-lookup`) | **PASS (`13/13` checks, `0` failed)** |
+| **Transport & TLS Status** | WinHTTP HTTPS APIs & local/public TCP Stratum vs Windows SChannel TLS | **HTTPS & TCP Live PASS · SChannel TLS Compiled Only / Unverified Live** |
 
 > **Engineering Reality Disclosures:**
 > 1. **1-Second Alternation (`~534` vs `~567 MH/s`):** Discrete batch completion quantization (`33.55M` nonces/launch ≈ `61.2 ms`) yields `16` vs `17` completed batches per `1.005s` polling window; total run stats use post-`clFinish` barriers.
 > 2. **Economics:** Even at `~1.95e7 H/J`, consumer SHA-256d (`~0.02 GH/J`) is `~3,000–5,500×` below break-even (`~60–110 GH/J` at `1.348e14` BTC diff & `$0.12/kWh`), and `~30 kH/s` LTC Scrypt is non-competitive vs Scrypt ASICs. Late-2026 **Etchash / KawPow / Autolykos2** DAGs exceed 4 GiB usable Windows VRAM, and **RandomX** (`XMR`) is **NOT IMPLEMENTED**.
-> 3. **Telemetry & TLS Labels:** GPU watts use hardware **`NVML_SENSOR`**, while Windows CPU watts use **`OS_TDP_ESTIMATE`** (`!= total laptop wall power`). WinHTTP HTTPS is live-verified; Windows **SChannel Stratum TLS (`stratum+ssl://`)** is **compiled only / NOT live-verified**.
+> 3. **Telemetry Labels:** GPU watts use hardware **`NVML_SENSOR`**, while Windows CPU watts use **`OS_TDP_ESTIMATE`** (`!= total laptop wall power`).
 
 ---
 
