@@ -68,6 +68,7 @@ using fn_nvmlDeviceGetTemperature    = nvmlReturn_t (*)(nvmlDevice_t, unsigned i
 using fn_nvmlDeviceGetClockInfo      = nvmlReturn_t (*)(nvmlDevice_t, unsigned int, unsigned int*);
 using fn_nvmlDeviceGetFanSpeed       = nvmlReturn_t (*)(nvmlDevice_t, unsigned int*);
 using fn_nvmlDeviceGetUtilization    = nvmlReturn_t (*)(nvmlDevice_t, nvmlUtilization_t*);
+using fn_nvmlDeviceGetThrottle       = nvmlReturn_t (*)(nvmlDevice_t, unsigned long long*);
 
 struct NVMLState {
 #ifdef _WIN32
@@ -90,6 +91,7 @@ struct NVMLState {
     fn_nvmlDeviceGetClockInfo pGetClock = nullptr;
     fn_nvmlDeviceGetFanSpeed pGetFan = nullptr;
     fn_nvmlDeviceGetUtilization pGetUtil = nullptr;
+    fn_nvmlDeviceGetThrottle pGetThrottle = nullptr;
 } g_nvml;
 
 template <typename Fn>
@@ -128,6 +130,7 @@ bool init_nvml() {
     g_nvml.pGetClock    = load_sym<fn_nvmlDeviceGetClockInfo>(lib, "nvmlDeviceGetClockInfo");
     g_nvml.pGetFan      = load_sym<fn_nvmlDeviceGetFanSpeed>(lib, "nvmlDeviceGetFanSpeed");
     g_nvml.pGetUtil     = load_sym<fn_nvmlDeviceGetUtilization>(lib, "nvmlDeviceGetUtilizationRates");
+    g_nvml.pGetThrottle = load_sym<fn_nvmlDeviceGetThrottle>(lib, "nvmlDeviceGetCurrentClocksThrottleReasons");
 
     if (!g_nvml.pInit || !g_nvml.pGetHandle) return false;
     if (g_nvml.pInit() != NVML_OK) return false;
@@ -553,6 +556,152 @@ extern "C" void omnihash_get_telemetry(OmniHashTelemetrySnapshot* out_snap) {
     }
 
     *out_snap = snap;
+}
+
+#ifdef _WIN32
+namespace {
+struct SYS_PROC_PERF_INFO_COMPAT {
+    LARGE_INTEGER IdleTime;
+    LARGE_INTEGER KernelTime;
+    LARGE_INTEGER UserTime;
+    LARGE_INTEGER DpcTime;
+    LARGE_INTEGER InterruptTime;
+    ULONG InterruptCount;
+};
+using fn_NtQuerySystemInformation = LONG (WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+static fn_NtQuerySystemInformation g_ntQuerySysInfo = nullptr;
+static std::mutex g_percore_mutex;
+static uint64_t g_prev_core_idle[OMNIHASH_MAX_LOGICAL_CORES]{};
+static uint64_t g_prev_core_total[OMNIHASH_MAX_LOGICAL_CORES]{};
+static double   g_cached_core_util[OMNIHASH_MAX_LOGICAL_CORES]{};
+static bool     g_percore_primed = false;
+}
+#endif
+
+extern "C" bool omnihash_get_detailed_telemetry(OmniHashDetailedTelemetry* out_det, uint32_t abi_version) {
+    if (!out_det || abi_version != OMNIHASH_TELEMETRY_ABI_VERSION) return false;
+    OmniHashDetailedTelemetry det{};
+    det.abi_version = OMNIHASH_TELEMETRY_ABI_VERSION;
+    uint32_t n_cores = g_logical_cores > 0 ? g_logical_cores : 1u;
+    if (n_cores > OMNIHASH_MAX_LOGICAL_CORES) n_cores = OMNIHASH_MAX_LOGICAL_CORES;
+    det.core_count = n_cores;
+
+#ifdef _WIN32
+    std::snprintf(det.os_telemetry_backend, sizeof(det.os_telemetry_backend), "Win32_NtQuery_CallNtPower");
+    MEMORYSTATUSEX mem_st{};
+    mem_st.dwLength = sizeof(mem_st);
+    if (GlobalMemoryStatusEx(&mem_st)) {
+        det.ram_total_bytes = static_cast<uint64_t>(mem_st.ullTotalPhys);
+        det.ram_avail_bytes = static_cast<uint64_t>(mem_st.ullAvailPhys);
+        det.commit_total_bytes = static_cast<uint64_t>(mem_st.ullTotalPageFile);
+        det.commit_avail_bytes = static_cast<uint64_t>(mem_st.ullAvailPageFile);
+        det.ram_used_pct = static_cast<double>(mem_st.dwMemoryLoad);
+    }
+
+    if (!g_powrprof) {
+        g_powrprof = LoadLibraryA("powrprof.dll");
+        if (g_powrprof) {
+            g_callNtPowerInfo = reinterpret_cast<fn_CallNtPowerInformation>(
+                GetProcAddress(g_powrprof, "CallNtPowerInformation")
+            );
+        }
+    }
+    if (g_callNtPowerInfo) {
+        PROCESSOR_POWER_INFORMATION_COMPAT pinfo[OMNIHASH_MAX_LOGICAL_CORES]{};
+        LONG st = g_callNtPowerInfo(11, nullptr, 0, pinfo, static_cast<ULONG>(sizeof(PROCESSOR_POWER_INFORMATION_COMPAT) * n_cores));
+        if (st == 0) {
+            for (uint32_t i = 0; i < n_cores; ++i) {
+                det.per_core_freq_mhz[i] = pinfo[i].CurrentMhz;
+                det.per_core_max_freq_mhz[i] = pinfo[i].MaxMhz;
+            }
+        }
+    }
+
+    if (!g_ntQuerySysInfo) {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        if (ntdll) {
+            g_ntQuerySysInfo = reinterpret_cast<fn_NtQuerySystemInformation>(
+                GetProcAddress(ntdll, "NtQuerySystemInformation")
+            );
+        }
+    }
+    if (g_ntQuerySysInfo) {
+        std::lock_guard<std::mutex> lock(g_percore_mutex);
+        SYS_PROC_PERF_INFO_COMPAT perf[OMNIHASH_MAX_LOGICAL_CORES]{};
+        ULONG ret_len = 0;
+        constexpr ULONG SystemProcessorPerformanceInformation = 8;
+        LONG st = g_ntQuerySysInfo(
+            SystemProcessorPerformanceInformation,
+            perf,
+            static_cast<ULONG>(sizeof(SYS_PROC_PERF_INFO_COMPAT) * n_cores),
+            &ret_len
+        );
+        if (st >= 0 && ret_len >= sizeof(SYS_PROC_PERF_INFO_COMPAT)) {
+            uint32_t actual = static_cast<uint32_t>(ret_len / sizeof(SYS_PROC_PERF_INFO_COMPAT));
+            if (actual > n_cores) actual = n_cores;
+            for (uint32_t i = 0; i < actual; ++i) {
+                uint64_t idle = static_cast<uint64_t>(perf[i].IdleTime.QuadPart);
+                uint64_t kern = static_cast<uint64_t>(perf[i].KernelTime.QuadPart);
+                uint64_t user = static_cast<uint64_t>(perf[i].UserTime.QuadPart);
+                uint64_t total = kern + user;
+                if (g_percore_primed && total > g_prev_core_total[i]) {
+                    uint64_t d_tot = total - g_prev_core_total[i];
+                    uint64_t d_idle = idle >= g_prev_core_idle[i] ? (idle - g_prev_core_idle[i]) : 0ULL;
+                    if (d_tot >= 200000ULL) {
+                        double util = 100.0 * (1.0 - static_cast<double>(d_idle) / static_cast<double>(d_tot));
+                        if (util < 0.0) util = 0.0;
+                        if (util > 100.0) util = 100.0;
+                        g_cached_core_util[i] = util;
+                        g_prev_core_idle[i] = idle;
+                        g_prev_core_total[i] = total;
+                    }
+                } else {
+                    g_prev_core_idle[i] = idle;
+                    g_prev_core_total[i] = total;
+                }
+                det.per_core_util_pct[i] = g_cached_core_util[i];
+            }
+            g_percore_primed = true;
+        }
+    }
+#elif defined(__linux__)
+    std::snprintf(det.os_telemetry_backend, sizeof(det.os_telemetry_backend), "Linux_ProcFS_SysFS");
+    for (uint32_t i = 0; i < n_cores; ++i) {
+        char path[96]{};
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq", i);
+        std::ifstream f(path);
+        uint32_t khz = 0;
+        if (f >> khz) det.per_core_freq_mhz[i] = khz / 1000u;
+    }
+#else
+    std::snprintf(det.os_telemetry_backend, sizeof(det.os_telemetry_backend), "Generic_Fallback");
+#endif
+
+    if (g_nvml.loaded && g_nvml.pGetThrottle) {
+        unsigned long long reasons = 0ULL;
+        if (g_nvml.pGetThrottle(g_nvml.dev, &reasons) == NVML_OK) {
+            det.gpu_throttle_supported = true;
+            det.gpu_throttle_reasons = static_cast<uint64_t>(reasons);
+            // Ignore benign GpuIdle bit (0x01) and ApplicationsClocksSetting (0x02)
+            uint64_t active_limit = reasons & ~0x03ULL;
+            if (active_limit == 0ULL) {
+                std::snprintf(det.gpu_throttle_label, sizeof(det.gpu_throttle_label), "NONE");
+            } else if ((reasons & 0x60ULL) != 0ULL) {
+                std::snprintf(det.gpu_throttle_label, sizeof(det.gpu_throttle_label), "THERMAL_SLOWDOWN");
+            } else if ((reasons & 0x04ULL) != 0ULL) {
+                std::snprintf(det.gpu_throttle_label, sizeof(det.gpu_throttle_label), "SW_POWER_CAP");
+            } else if ((reasons & 0x08ULL) != 0ULL) {
+                std::snprintf(det.gpu_throttle_label, sizeof(det.gpu_throttle_label), "HW_SLOWDOWN");
+            } else {
+                std::snprintf(det.gpu_throttle_label, sizeof(det.gpu_throttle_label), "CLOCK_CAP_ACTIVE");
+            }
+        }
+    } else {
+        std::snprintf(det.gpu_throttle_label, sizeof(det.gpu_throttle_label), "UNAVAILABLE");
+    }
+
+    *out_det = det;
+    return true;
 }
 
 extern "C" bool omnihash_tune_gpu(uint32_t power_limit_watts, bool* out_clamped) {

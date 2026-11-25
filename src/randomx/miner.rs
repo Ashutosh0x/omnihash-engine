@@ -195,11 +195,22 @@ fn compute_stats(vals: &[f64]) -> (f64, f64, f64, f64, f64) {
 }
 
 pub fn run_benchmark(
+    hw: &ffi::OmniHashHardwareInfo,
+    cfg: &RandomXConfig,
+    seconds: u64,
+    runs: usize,
+    csv_path: Option<&str>,
+) -> Result<BenchmarkSummary, String> {
+    run_benchmark_with_quiet(hw, cfg, seconds, runs, csv_path, false)
+}
+
+pub fn run_benchmark_with_quiet(
     _hw: &ffi::OmniHashHardwareInfo,
     cfg: &RandomXConfig,
     seconds: u64,
     runs: usize,
     csv_path: Option<&str>,
+    quiet: bool,
 ) -> Result<BenchmarkSummary, String> {
     cfg.validate()?;
     let caps = probe_hardware()?;
@@ -207,26 +218,28 @@ pub fn run_benchmark(
     let runs_clamped = runs.max(1);
     let secs_clamped = seconds.max(1);
 
-    println!("[RandomX Benchmark Setup]");
-    println!(
-        "  Host Topology      : {}P/{}L (req={}) | NUMA={} | Scratchpads={} MiB",
-        plan.physical_cores,
-        plan.logical_cores,
-        plan.requested_threads,
-        plan.numa_nodes,
-        plan.scratchpad_total_mib
-    );
-    println!(
-        "  Thread Plan        : {} worker(s) ({}P + {} SMT) | {}",
-        plan.active_threads, plan.physical_workers, plan.smt_workers, plan.smt_contention_note
-    );
-    println!(
-        "  Requested Config   : mem={} | exec={} | large_pages={} | allow_fallback={}",
-        cfg.mem_mode.as_str(),
-        cfg.exec_mode.as_str(),
-        cfg.huge_pages,
-        cfg.allow_fallback
-    );
+    if !quiet {
+        println!("[RandomX Benchmark Setup]");
+        println!(
+            "  Host Topology      : {}P/{}L (req={}) | NUMA={} | Scratchpads={} MiB",
+            plan.physical_cores,
+            plan.logical_cores,
+            plan.requested_threads,
+            plan.numa_nodes,
+            plan.scratchpad_total_mib
+        );
+        println!(
+            "  Thread Plan        : {} worker(s) ({}P + {} SMT) | {}",
+            plan.active_threads, plan.physical_workers, plan.smt_workers, plan.smt_contention_note
+        );
+        println!(
+            "  Requested Config   : mem={} | exec={} | large_pages={} | allow_fallback={}",
+            cfg.mem_mode.as_str(),
+            cfg.exec_mode.as_str(),
+            cfg.huge_pages,
+            cfg.allow_fallback
+        );
+    }
 
     let init_threads = caps.physical_cores.max(1);
     let seed = b"omnihash-randomx-benchmark-epoch-2026";
@@ -244,20 +257,22 @@ pub fn run_benchmark(
     let rep = &ctx.report;
     let allocated_mib = (rep.allocated_bytes as f64) / (1024.0 * 1024.0);
     let fb_reason = cbuf_to_string(&rep.fallback_reason);
-    println!(
-        "  Allocated Context  : {} | Exec={} | AES={} | LargePages={} | RAM={:.1} MiB",
-        ctx.actual_mode_label(),
-        ctx.actual_exec_label(),
-        ctx.actual_aes_label(),
-        rep.large_pages_active,
-        allocated_mib
-    );
-    println!(
-        "  Init Timing        : Cache={:.1} ms | Dataset={:.1} ms",
-        rep.cache_init_ms, rep.dataset_init_ms
-    );
-    if rep.fallback_used {
-        println!("  [FALLBACK NOTICE]  : {}", fb_reason);
+    if !quiet {
+        println!(
+            "  Allocated Context  : {} | Exec={} | AES={} | LargePages={} | RAM={:.1} MiB",
+            ctx.actual_mode_label(),
+            ctx.actual_exec_label(),
+            ctx.actual_aes_label(),
+            rep.large_pages_active,
+            allocated_mib
+        );
+        println!(
+            "  Init Timing        : Cache={:.1} ms | Dataset={:.1} ms",
+            rep.cache_init_ms, rep.dataset_init_ms
+        );
+        if rep.fallback_used {
+            println!("  [FALLBACK NOTICE]  : {}", fb_reason);
+        }
     }
 
     let mut run_rates = Vec::with_capacity(runs_clamped);
@@ -342,24 +357,26 @@ pub fn run_benchmark(
         let hs = (total_h as f64) / elapsed;
         run_rates.push(hs);
         let snap_summary = build_summary_sample(total_h, elapsed, plan.active_threads, &run_snaps);
-        println!(
-            "  Run {}/{}: {:.2} H/s ({:.2} H/s/T, {} hashes in {:.2}s, CPU {:.1}% @ {} MHz, Temp {}, RAM {:.1}%, {:.2} H/W)",
-            run_idx + 1,
-            runs_clamped,
-            snap_summary.hashrate_hs,
-            snap_summary.per_thread_hs,
-            snap_summary.total_hashes,
-            snap_summary.elapsed_sec,
-            snap_summary.cpu_util_pct,
-            snap_summary.cpu_freq_mhz,
-            if snap_summary.cpu_temp_measured {
-                format!("{:.1}C", snap_summary.cpu_temp_c)
-            } else {
-                "N/A".to_string()
-            },
-            snap_summary.ram_used_pct,
-            snap_summary.hashes_per_watt
-        );
+        if !quiet {
+            println!(
+                "  Run {}/{}: {:.2} H/s ({:.2} H/s/T, {} hashes in {:.2}s, CPU {:.1}% @ {} MHz, Temp {}, RAM {:.1}%, {:.2} H/W)",
+                run_idx + 1,
+                runs_clamped,
+                snap_summary.hashrate_hs,
+                snap_summary.per_thread_hs,
+                snap_summary.total_hashes,
+                snap_summary.elapsed_sec,
+                snap_summary.cpu_util_pct,
+                snap_summary.cpu_freq_mhz,
+                if snap_summary.cpu_temp_measured {
+                    format!("{:.1}C", snap_summary.cpu_temp_c)
+                } else {
+                    "N/A".to_string()
+                },
+                snap_summary.ram_used_pct,
+                snap_summary.hashes_per_watt
+            );
+        }
         all_snaps.extend(run_snaps);
     }
 
@@ -397,35 +414,42 @@ pub fn run_benchmark(
         ram_used_pct: host_summary.ram_used_pct,
     };
 
-    println!("\n[RandomX Benchmark Summary]");
-    println!(
-        "  Throughput (H/s)   : Mean={:.2} | Median={:.2} | StdDev={:.2} | Min={:.2} | Max={:.2}",
-        summary.mean_hs, summary.median_hs, summary.stddev_hs, summary.min_hs, summary.max_hs
-    );
-    println!(
-        "  Efficiency         : {:.2} H/W using CPU Est {:.1} W ({}) | RAM Used {:.1}%",
-        summary.hashes_per_watt, summary.avg_cpu_watts, summary.power_source, summary.ram_used_pct
-    );
-    println!(
-        "  Per-Thread (last)  : [{}] | Fallback={}{}",
-        summary
-            .per_thread_hs
-            .iter()
-            .map(|r| format!("{:.1}", r))
-            .collect::<Vec<_>>()
-            .join(", "),
-        summary.fallback_used,
-        if summary.fallback_used {
-            format!(" ({})", summary.fallback_reason)
-        } else {
-            String::new()
-        }
-    );
-    println!("  Runs Recorded      : {:?}", summary.run_rates);
+    if !quiet {
+        println!("\n[RandomX Benchmark Summary]");
+        println!(
+            "  Throughput (H/s)   : Mean={:.2} | Median={:.2} | StdDev={:.2} | Min={:.2} | Max={:.2}",
+            summary.mean_hs, summary.median_hs, summary.stddev_hs, summary.min_hs, summary.max_hs
+        );
+        println!(
+            "  Efficiency         : {:.2} H/W using CPU Est {:.1} W ({}) | RAM Used {:.1}%",
+            summary.hashes_per_watt,
+            summary.avg_cpu_watts,
+            summary.power_source,
+            summary.ram_used_pct
+        );
+        println!(
+            "  Per-Thread (last)  : [{}] | Fallback={}{}",
+            summary
+                .per_thread_hs
+                .iter()
+                .map(|r| format!("{:.1}", r))
+                .collect::<Vec<_>>()
+                .join(", "),
+            summary.fallback_used,
+            if summary.fallback_used {
+                format!(" ({})", summary.fallback_reason)
+            } else {
+                String::new()
+            }
+        );
+        println!("  Runs Recorded      : {:?}", summary.run_rates);
+    }
 
     if let Some(path) = csv_path {
         write_benchmark_csv(path, &summary)?;
-        println!("  CSV Appended       : {}", path);
+        if !quiet {
+            println!("  CSV Appended       : {}", path);
+        }
     }
     write_runtime_state(
         "BENCHMARK_COMPLETE",

@@ -313,7 +313,7 @@ impl PoolStream {
         } else {
             let stream = TcpStream::connect((host, port))
                 .map_err(|e| format!("TCP connect {}:{} failed: {}", host, port, e))?;
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let cloned = stream
                 .try_clone()
@@ -606,71 +606,77 @@ pub fn run_monero_pool_session(
                 break;
             }
 
-            // Read async pool messages
-            match conn.try_read_line() {
-                Ok(Some(line)) if !line.is_empty() => {
-                    if let Some(job) = parse_monero_job_line(&line) {
-                        stats.jobs_received += 1;
-                        stats.last_difficulty = job.effective_difficulty;
-                        let need_reseed = cached_ctx
-                            .as_ref()
-                            .map(|c| c.seed_key != job.seed_hash)
-                            .unwrap_or(true);
-                        if need_reseed {
-                            let new_ctx =
-                                RandomXContext::new(&super::engine::RandomXContextOptions {
-                                    key: &job.seed_hash,
-                                    mem_mode: cfg.mem_mode,
-                                    exec_mode: cfg.exec_mode,
-                                    aes_mode: cfg.aes_mode,
-                                    use_large_pages: cfg.huge_pages,
-                                    use_secure_jit: cfg.secure_jit,
-                                    allow_fallback: cfg.allow_fallback,
-                                    init_threads: caps.physical_cores.max(1),
-                                })?;
-                            stats.epoch_switches += 1;
-                            println!(
-                                "[EPOCH SWITCH] New seed={}.. | {} | Cache={:.1}ms Dataset={:.1}ms",
-                                &job.seed_hash_hex[..16.min(job.seed_hash_hex.len())],
-                                new_ctx.actual_mode_label(),
-                                new_ctx.report.cache_init_ms,
-                                new_ctx.report.dataset_init_ms
-                            );
-                            cached_ctx = Some(Arc::clone(&new_ctx));
-                            if let Ok(mut guard) = ctx_slot.lock() {
-                                *guard = Some(new_ctx);
+            // Drain ready async pool messages before flushing new shares
+            for _ in 0..8 {
+                match conn.try_read_line() {
+                    Ok(Some(line)) if !line.is_empty() => {
+                        if let Some(job) = parse_monero_job_line(&line) {
+                            stats.jobs_received += 1;
+                            stats.last_difficulty = job.effective_difficulty;
+                            let need_reseed = cached_ctx
+                                .as_ref()
+                                .map(|c| c.seed_key != job.seed_hash)
+                                .unwrap_or(true);
+                            if need_reseed {
+                                let new_ctx =
+                                    RandomXContext::new(&super::engine::RandomXContextOptions {
+                                        key: &job.seed_hash,
+                                        mem_mode: cfg.mem_mode,
+                                        exec_mode: cfg.exec_mode,
+                                        aes_mode: cfg.aes_mode,
+                                        use_large_pages: cfg.huge_pages,
+                                        use_secure_jit: cfg.secure_jit,
+                                        allow_fallback: cfg.allow_fallback,
+                                        init_threads: caps.physical_cores.max(1),
+                                    })?;
+                                stats.epoch_switches += 1;
+                                println!(
+                                    "[EPOCH SWITCH] New seed={}.. | {} | Cache={:.1}ms Dataset={:.1}ms",
+                                    &job.seed_hash_hex[..16.min(job.seed_hash_hex.len())],
+                                    new_ctx.actual_mode_label(),
+                                    new_ctx.report.cache_init_ms,
+                                    new_ctx.report.dataset_init_ms
+                                );
+                                cached_ctx = Some(Arc::clone(&new_ctx));
+                                if let Ok(mut guard) = ctx_slot.lock() {
+                                    *guard = Some(new_ctx);
+                                }
+                                active_epoch.fetch_add(1, Ordering::Release);
                             }
-                            active_epoch.fetch_add(1, Ordering::Release);
+                            if let Ok(mut g) = current_job.lock() {
+                                *g = Some(job);
+                            }
+                        } else if line.contains("\"status\":\"OK\"") {
+                            stats.shares_accepted += 1;
+                            println!(
+                                "[POOL ACCEPTED] accepted={} rejected={}",
+                                stats.shares_accepted, stats.shares_rejected
+                            );
+                        } else if line.contains("\"error\"") && !line.contains("\"error\":null") {
+                            let msg = extract_json_str(&line, "message")
+                                .unwrap_or_else(|| "Pool error".to_string());
+                            if msg.to_ascii_lowercase().contains("stale")
+                                || msg.to_ascii_lowercase().contains("expired")
+                            {
+                                stats.shares_stale += 1;
+                            } else {
+                                stats.shares_rejected += 1;
+                            }
+                            println!("[POOL REJECTED] {}", msg);
                         }
-                        if let Ok(mut g) = current_job.lock() {
-                            *g = Some(job);
-                        }
-                    } else if line.contains("\"status\":\"OK\"") {
-                        stats.shares_accepted += 1;
-                        println!(
-                            "[POOL ACCEPTED] accepted={} rejected={}",
-                            stats.shares_accepted, stats.shares_rejected
-                        );
-                    } else if line.contains("\"error\"") && !line.contains("\"error\":null") {
-                        let msg = extract_json_str(&line, "message")
-                            .unwrap_or_else(|| "Pool error".to_string());
-                        if msg.to_ascii_lowercase().contains("stale")
-                            || msg.to_ascii_lowercase().contains("expired")
-                        {
-                            stats.shares_stale += 1;
-                        } else {
-                            stats.shares_rejected += 1;
-                        }
-                        println!("[POOL REJECTED] {}", msg);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        println!("[POOL DISCONNECT] {}", e);
+                        stats.reconnects += 1;
+                        reconnect_needed = true;
+                        break;
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    println!("[POOL DISCONNECT] {}", e);
-                    stats.reconnects += 1;
-                    reconnect_needed = true;
-                    break;
-                }
+            }
+            if reconnect_needed {
+                break;
             }
 
             // Flush solved shares
@@ -691,7 +697,9 @@ pub fn run_monero_pool_session(
                 let sub_msg = build_submit_json(req_id, &session_id, &job_id, nonce, &hash);
                 req_id += 1;
                 stats.shares_submitted += 1;
-                if conn.send_line(&sub_msg).is_err() {
+                if let Err(e) = conn.send_line(&sub_msg) {
+                    println!("[POOL DISCONNECT] {}", e);
+                    stats.reconnects += 1;
                     reconnect_needed = true;
                     break;
                 }
@@ -707,9 +715,13 @@ pub fn run_monero_pool_session(
             if last_keepalive.elapsed() >= Duration::from_secs(45) {
                 let ka = build_keepalived_json(req_id, &session_id);
                 req_id += 1;
-                if conn.send_line(&ka).is_ok() {
-                    stats.keepalives_sent += 1;
+                if let Err(e) = conn.send_line(&ka) {
+                    println!("[POOL DISCONNECT] {}", e);
+                    stats.reconnects += 1;
+                    reconnect_needed = true;
+                    break;
                 }
+                stats.keepalives_sent += 1;
                 last_keepalive = Instant::now();
             }
 

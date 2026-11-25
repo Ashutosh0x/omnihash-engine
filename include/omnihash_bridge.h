@@ -161,9 +161,30 @@ __attribute__((aligned(64)))
 #endif
 OmniHashResult;
 
+#define OMNIHASH_TELEMETRY_ABI_VERSION 1u
+#define OMNIHASH_MAX_LOGICAL_CORES 64u
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t core_count;
+    double   per_core_util_pct[OMNIHASH_MAX_LOGICAL_CORES];
+    uint32_t per_core_freq_mhz[OMNIHASH_MAX_LOGICAL_CORES];
+    uint32_t per_core_max_freq_mhz[OMNIHASH_MAX_LOGICAL_CORES];
+    uint64_t ram_total_bytes;
+    uint64_t ram_avail_bytes;
+    uint64_t commit_total_bytes;
+    uint64_t commit_avail_bytes;
+    double   ram_used_pct;
+    uint64_t gpu_throttle_reasons;
+    bool     gpu_throttle_supported;
+    char     gpu_throttle_label[48];
+    char     os_telemetry_backend[32];
+} OmniHashDetailedTelemetry;
+
 // Lifecycle & Introspection
 bool omnihash_init_hardware(OmniHashHardwareInfo* out_info);
 void omnihash_get_telemetry(OmniHashTelemetrySnapshot* out_snap);
+bool omnihash_get_detailed_telemetry(OmniHashDetailedTelemetry* out_det, uint32_t abi_version);
 void omnihash_cleanup(void);
 bool omnihash_pin_current_thread(uint32_t logical_core_index);
 

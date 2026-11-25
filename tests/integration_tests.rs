@@ -291,3 +291,69 @@ fn integration_cli_randomx_and_monero_security() {
     assert!(disc.status.success());
     let _ = std::fs::remove_file(&tmp_xmr_cfg);
 }
+
+#[test]
+fn integration_cli_v050_help_and_run_all() {
+    let bin = env!("CARGO_BIN_EXE_omnihash-engine");
+
+    // 1. CLI usage lists v0.5.0 TUI & unified execution entrypoints
+    let usage = Command::new(bin)
+        .output()
+        .expect("Failed executing omnihash-engine with no args");
+    assert!(usage.status.success());
+    let u_str = String::from_utf8_lossy(&usage.stdout);
+    assert!(u_str.contains("v0.5.0"), "Expected v0.5.0 banner");
+    assert!(u_str.contains("tui"), "Expected tui subcommand in usage");
+    assert!(
+        u_str.contains("run-all"),
+        "Expected run-all subcommand in usage"
+    );
+
+    // 2. Run headless `run-all` inside an isolated temp dir so exported reports do not pollute repo
+    let tmp_dir = std::env::temp_dir().join("omnihash_v050_run_all_integ");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("Failed creating temp run-all dir");
+
+    let run_all = Command::new(bin)
+        .arg("run-all")
+        .current_dir(&tmp_dir)
+        .output()
+        .expect("Failed executing omnihash-engine run-all");
+    assert!(run_all.status.success(), "run-all failed");
+    let s = String::from_utf8_lossy(&run_all.stdout);
+    assert!(s.contains("[UNIFIED ORCHESTRATOR]"));
+    assert!(s.contains("[TELEMETRY]"));
+    assert!(s.contains("[ETH]") && s.contains("PoS"));
+    assert!(s.contains("[PASS] BTC SHA-256d"));
+    assert!(s.contains("[PASS] Monero RandomX"));
+    assert!(s.contains("[PASS] Litecoin Scrypt-1024-1-1"));
+    assert!(s.contains("[PASS] Wallet Secret Rejection"));
+    assert!(s.contains("[RESULT] BTC="));
+
+    // Verify snapshot report bundle was exported inside tmp_dir/reports/
+    let rep_dir = tmp_dir.join("reports");
+    let mut found_json = false;
+    let mut found_md = false;
+    let mut found_csv = false;
+    if let Ok(rd) = std::fs::read_dir(&rep_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("TUI_SNAPSHOT_") && name.ends_with(".json") {
+                found_json = true;
+                let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                assert!(content.contains("\"verification_checks\""));
+                assert!(content.contains("\"ETH\""));
+            } else if name.starts_with("TUI_EXECUTION_REPORT_") && name.ends_with(".md") {
+                found_md = true;
+            } else if name.starts_with("TUI_BENCHMARK_SNAPSHOT_") && name.ends_with(".csv") {
+                found_csv = true;
+            }
+        }
+    }
+    assert!(
+        found_json && found_md && found_csv,
+        "Expected JSON/MD/CSV snapshot exports in isolated reports dir"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

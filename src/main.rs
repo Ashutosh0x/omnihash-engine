@@ -1,11 +1,16 @@
+mod adapters;
 mod arbiter;
 mod config;
 mod ffi;
 mod mep;
 mod monero_wallet;
 mod network;
+mod orchestrator;
 mod randomx;
+mod reports_gen;
 mod stratum;
+#[cfg(feature = "tui")]
+mod tui;
 mod wallet;
 
 use config::OmniConfig;
@@ -22,14 +27,16 @@ impl Drop for HardwareGuard {
 
 fn print_banner() {
     println!("==================================================================");
-    println!("  OmniHash-Engine v0.4.1 | Zero-Fee C++20 / OpenCL / RandomX / Rust");
-    println!("  Production Telemetry, Verification, RandomX & Stratum Platform  ");
+    println!("  OmniHash-Engine v0.5.0 | Zero-Fee C++20 / OpenCL / RandomX / TUI");
+    println!("  Real-Time Intelligence, Verification, Wallet & Mining Platform  ");
     println!("==================================================================");
 }
 
 fn print_usage() {
     println!("Usage: omnihash-engine <command> [options]\n");
     println!("Commands:");
+    println!("  tui                   Launch full-screen real-time Ratatui Intelligence TUI (13 screens)");
+    println!("  run-all [--tui]       Orchestrate verify + RPC/pool checks + calibration + reports (interactive TUI or headless)");
     println!("  hardware (or info)    Inspect CPU ISA, RAM, NVML GPU, OpenCL, RAPL, & sensors");
     println!("  verify                Consensus & differential verification (SHA-256d 5-way + Blake2b + LTC Scrypt)");
     println!("  randomx               Monero RandomX CPU engine (hardware|verify|benchmark|pool|stop|status|profitability|wallet|earnings|payout-history)");
@@ -766,8 +773,120 @@ fn cmd_test_all(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig) -> Result<()
     Ok(())
 }
 
+fn launch_tui_mode(info: ffi::OmniHashHardwareInfo, cfg: OmniConfig, auto_run_all: bool) {
+    #[cfg(feature = "tui")]
+    {
+        if let Err(e) = tui::run_tui(info, cfg, auto_run_all) {
+            eprintln!("[TUI ERROR] {}", e);
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = (info, cfg, auto_run_all);
+        eprintln!("[ERROR] This binary was compiled with `--no-default-features` (TUI disabled). Rebuild with default features to run TUI.");
+        std::process::exit(1);
+    }
+}
+
+fn run_all_headless(info: ffi::OmniHashHardwareInfo, cfg: OmniConfig) {
+    println!("[UNIFIED ORCHESTRATOR] Launching headless `run-all` pipeline...");
+    let coord = orchestrator::EngineCoordinator::start(info, cfg, true);
+    let mut last_stage = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let snap = coord.get_snapshot();
+        if snap.run_all_stage != last_stage {
+            println!("  [STAGE] {}", snap.run_all_stage);
+            last_stage = snap.run_all_stage.clone();
+        }
+        if !snap.run_all_active && last_stage != "IDLE" {
+            let core_count = snap.per_core_util.len();
+            let core_preview: Vec<String> = snap
+                .per_core_util
+                .iter()
+                .zip(snap.per_core_freq.iter())
+                .take(6)
+                .enumerate()
+                .map(|(i, (u, f))| format!("C{}:{:.0}%@{}MHz", i, u, f))
+                .collect();
+            println!(
+                "  [TELEMETRY] Backend={} | CPU {}% @ {}MHz {:.1}W ({}) [{} cores: {}] | GPU {:.1}C {:.1}W ({}) Throttle={} | RAM {:.1}%",
+                snap.telemetry_backend,
+                snap.cpu_util_pct.round(),
+                snap.cpu_freq_mhz,
+                snap.cpu_watts,
+                snap.cpu_power_source,
+                core_count,
+                core_preview.join(" "),
+                snap.gpu_temp_c,
+                snap.gpu_watts,
+                snap.gpu_power_source,
+                snap.gpu_throttle_label,
+                snap.ram_used_pct
+            );
+            for coin in adapters::CoinId::all() {
+                let mkt = snap.markets.get(&coin);
+                let net = snap.networks.get(&coin);
+                let usd = mkt
+                    .and_then(|q| q.usd)
+                    .map(|v| format!("${:.2}", v))
+                    .unwrap_or_else(|| "N/A".to_string());
+                let inr = mkt
+                    .and_then(|q| q.inr)
+                    .map(|v| format!("INR {:.2}", v))
+                    .unwrap_or_else(|| "N/A".to_string());
+                let height = net
+                    .and_then(|n| n.height)
+                    .map(|h| h.to_string())
+                    .unwrap_or_else(|| "N/A".to_string());
+                let m_src = mkt.map(|q| q.source.as_str()).unwrap_or("NONE");
+                let n_src = net.map(|n| n.source.as_str()).unwrap_or("NONE");
+                let extra = if coin.is_pos() {
+                    net.and_then(|n| n.pos_summary.as_deref())
+                        .unwrap_or("PoS (Zero PoW)")
+                } else {
+                    net.map(|n| n.fee_summary.as_str()).unwrap_or("UNAVAILABLE")
+                };
+                println!(
+                    "    [{:<3}] Spot={} ({}) | Height={} | MktSrc={} | NetSrc={} | {}",
+                    coin.ticker(),
+                    usd,
+                    inr,
+                    height,
+                    m_src,
+                    n_src,
+                    extra
+                );
+            }
+            for v in &snap.verifications {
+                println!("    [{}] {} ({})", v.status.label(), v.name, v.detail);
+            }
+            println!(
+                "  [RESULT] BTC={:.2} MH/s | XMR={:.2} H/s | Final={}",
+                snap.btc_measured_mhs, snap.xmr_measured_hs, snap.run_all_stage
+            );
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            coord.send(orchestrator::EngineCommand::CancelActive);
+            eprintln!("[TIMEOUT] Headless `run-all` reached 90s timeout.");
+            std::process::exit(1);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 fn main() {
-    print_banner();
+    let args: Vec<String> = env::args().collect();
+    let is_tui_launch = args.get(1).map(String::as_str) == Some("tui")
+        || (args.get(1).map(String::as_str) == Some("run-all")
+            && args.iter().any(|a| a == "--tui"));
+
+    if !is_tui_launch {
+        print_banner();
+    }
+
     let mut cfg = match OmniConfig::load(None) {
         Ok(c) => c,
         Err(e) => {
@@ -782,13 +901,20 @@ fn main() {
     }
     let _guard = HardwareGuard;
 
-    let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_usage();
         return;
     }
 
     match args[1].as_str() {
+        "tui" => launch_tui_mode(info, cfg, false),
+        "run-all" => {
+            if args.iter().any(|a| a == "--tui") {
+                launch_tui_mode(info, cfg, true);
+            } else {
+                run_all_headless(info, cfg);
+            }
+        }
         "hardware" | "info" => cmd_hardware(&info),
         "verify" => {
             if let Err(e) = cmd_verify(&info) {

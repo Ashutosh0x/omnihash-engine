@@ -154,9 +154,41 @@ impl Default for OmniHashResult {
     }
 }
 
+pub const OMNIHASH_TELEMETRY_ABI_VERSION: u32 = 1;
+pub const OMNIHASH_MAX_LOGICAL_CORES: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OmniHashDetailedTelemetry {
+    pub abi_version: u32,
+    pub core_count: u32,
+    pub per_core_util_pct: [f64; OMNIHASH_MAX_LOGICAL_CORES],
+    pub per_core_freq_mhz: [u32; OMNIHASH_MAX_LOGICAL_CORES],
+    pub per_core_max_freq_mhz: [u32; OMNIHASH_MAX_LOGICAL_CORES],
+    pub ram_total_bytes: u64,
+    pub ram_avail_bytes: u64,
+    pub commit_total_bytes: u64,
+    pub commit_avail_bytes: u64,
+    pub ram_used_pct: f64,
+    pub gpu_throttle_reasons: u64,
+    pub gpu_throttle_supported: bool,
+    pub gpu_throttle_label: [c_char; 48],
+    pub os_telemetry_backend: [c_char; 32],
+}
+
+impl Default for OmniHashDetailedTelemetry {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 extern "C" {
     pub fn omnihash_init_hardware(out_info: *mut OmniHashHardwareInfo) -> bool;
     pub fn omnihash_get_telemetry(out_snap: *mut OmniHashTelemetrySnapshot);
+    pub fn omnihash_get_detailed_telemetry(
+        out_det: *mut OmniHashDetailedTelemetry,
+        abi_version: u32,
+    ) -> bool;
     pub fn omnihash_cleanup();
     pub fn omnihash_pin_current_thread(logical_core_index: u32) -> bool;
     pub fn omnihash_sha256d_header_mode(header80: *const u8, cpu_mode: u32, out_hash32: *mut u8);
@@ -254,9 +286,18 @@ pub fn cstr_from_ptr(buf: &[c_char]) -> String {
 }
 
 pub fn https_get_string(host: &str, port: u16, path: &str) -> Result<String, String> {
+    https_get_string_with_cap(host, port, path, 65_536)
+}
+
+pub fn https_get_string_with_cap(
+    host: &str,
+    port: u16,
+    path: &str,
+    cap_bytes: usize,
+) -> Result<String, String> {
     let c_host = CString::new(host).map_err(|e| e.to_string())?;
     let c_path = CString::new(path).map_err(|e| e.to_string())?;
-    let mut buf = vec![0i8; 65536];
+    let mut buf = vec![0i8; cap_bytes.max(4096)];
     let mut out_len = 0u32;
     let mut status = 0i32;
 
