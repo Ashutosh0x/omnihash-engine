@@ -1,0 +1,34 @@
+# OmniHash-Engine v0.5.3 Non-Custodial Watch-Only Wallet Template
+# Copy to `config/wallets.toml` (or pass `--wallet-config <PATH>`) and replace placeholders
+# with your OWN public receiving addresses and read-only node/wallet RPC URLs.
+# SECURITY: NEVER place private keys, WIFs, xprvs, seed phrases, or raw passwords in this file.
+
+[btc]
+env = "mainnet"
+address = "REPLACE_WITH_YOUR_PUBLIC_BTC_ADDRESS"
+address_type = "bech32"
+worker = "rig1"
+payout_threshold = 0.00100000
+# Optional read-only local bitcoind RPC for live confirmation tracking:
+# rpc_url = "http://127.0.0.1:8332"
+# rpc_user = "omnihash_readonly"
+# rpc_pass_env = "OMNIHASH_BTC_RPC_PASS"
+
+[xmr]
+env = "mainnet"
+address = "REPLACE_WITH_YOUR_PUBLIC_XMR_PRIMARY_OR_SUBADDRESS"
+worker = "rig1"
+payout_threshold = 0.010000000000
+# Optional read-only local monero-wallet-rpc for live balance & TX reconciliation:
+# rpc_url = "http://127.0.0.1:18082/json_rpc"
+# rpc_user = "ro"
+# rpc_pass_env = "OMNIHASH_XMR_RPC_PASS"
+
+[ltc]
+env = "mainnet"
+address = "REPLACE_WITH_YOUR_PUBLIC_LTC_ADDRESS"
+address_type = "bech32"
+worker = "rig1"
+payout_threshold = 0.02000000
+# Optional read-only local litecoind RPC:
+# rpc_url = "http://127.0.0.1:9332"

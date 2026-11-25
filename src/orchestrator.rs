@@ -12,6 +12,10 @@ use crate::adapters::node_rpc::{collect_wallet_rpc_overview, WalletRpcOverview};
 use crate::adapters::ws_feed::WsFeedHandle;
 use crate::adapters::{unix_now, AdapterHealth, CheckStatus, CoinId};
 use crate::config::OmniConfig;
+use crate::mining_engine::{
+    discover_mining_targets, sync_wallet_confirmations, LiveMiningLaunchCtx, LiveMiningSnapshot,
+    LiveMiningSupervisor, MiningDeviceMode, RunAllOptions,
+};
 use crate::reports_gen::{load_historical_benchmarks, BenchmarkCsvRow};
 use crate::{ffi, monero_wallet, randomx, stratum};
 
@@ -111,6 +115,10 @@ pub struct EngineSnapshot {
     pub commit_total_bytes: u64,
     pub commit_avail_bytes: u64,
     pub ram_used_pct: f64,
+    pub process_rss_bytes: u64,
+    pub process_private_bytes: u64,
+    pub cpu_sensor_status: String,
+    pub gpu_sensor_status: String,
 
     // Live telemetry histories for charts/sparklines
     pub cpu_util_history: Vec<u64>,
@@ -130,6 +138,9 @@ pub struct EngineSnapshot {
     pub ltc_measured_khs: f64,
     pub blake2b_measured_mhs: f64,
     pub bench_history: Vec<BenchmarkCsvRow>,
+
+    // Live v0.5.1 Mining Proof & Accounting (never mixed with calibration benchmarks)
+    pub mining: LiveMiningSnapshot,
 
     // Cryptographic security checks
     pub verifications: Vec<VerificationCheck>,
@@ -230,6 +241,14 @@ impl EngineSnapshot {
             commit_total_bytes: 0,
             commit_avail_bytes: 0,
             ram_used_pct: 0.0,
+            process_rss_bytes: 0,
+            process_private_bytes: 0,
+            cpu_sensor_status: "INIT".to_string(),
+            gpu_sensor_status: if hw.has_nvml {
+                "NVML_LIVE".to_string()
+            } else {
+                "NVML_UNAVAILABLE".to_string()
+            },
             cpu_util_history: Vec::new(),
             gpu_temp_history: Vec::new(),
             gpu_power_history: Vec::new(),
@@ -243,8 +262,16 @@ impl EngineSnapshot {
             ltc_measured_khs: ltc_khs,
             blake2b_measured_mhs: 142.0,
             bench_history,
+            mining: {
+                let mut ms = LiveMiningSnapshot::default();
+                let (_t, workers) = discover_mining_targets(hw, app_cfg, &RunAllOptions::default());
+                ms.workers = workers;
+                ms
+            },
             verifications,
-            logs: vec!["[INIT] OmniHash v0.5.0 Intelligence Engine initialized.".to_string()],
+            logs: vec![
+                "[INIT] OmniHash v0.5.3 Intelligence & Live Mining Engine initialized.".to_string(),
+            ],
             exec_history: Vec::new(),
             settings: OrchestratorSettings {
                 electricity_usd_per_kwh: app_cfg.electricity_usd_per_kwh,
@@ -318,6 +345,9 @@ pub enum EngineCommand {
     RunNetworkDiagnostics,
     ExportReports,
     UpdateSettings(OrchestratorSettings),
+    StartDryRunMining,
+    StartAuthorizedLiveMining,
+    StopLiveMining,
     Shutdown,
 }
 
@@ -338,16 +368,28 @@ impl EngineCoordinator {
         let pause_flag = Arc::new(AtomicBool::new(false));
         let ws_handle = WsFeedHandle::spawn();
         let (tx, rx) = mpsc::channel::<EngineCommand>();
+        let supervisor_slot: Arc<Mutex<Option<LiveMiningSupervisor>>> = Arc::new(Mutex::new(None));
 
-        // 1. Hardware Telemetry Thread (1s cadence)
+        // 1. Hardware Telemetry & Live Mining Snapshot Sync Thread (1s cadence)
         let snap_hw = Arc::clone(&snapshot);
         let pause_hw = Arc::clone(&pause_flag);
+        let sup_hw = Arc::clone(&supervisor_slot);
         let stop_hw = Arc::new(AtomicBool::new(false));
         let stop_hw_flag = Arc::clone(&stop_hw);
         let hw_thread = thread::spawn(move || {
             while !stop_hw_flag.load(Ordering::Relaxed) {
                 if !pause_hw.load(Ordering::Relaxed) {
                     sample_hardware_into(&snap_hw);
+                }
+                if let Ok(sg) = sup_hw.lock() {
+                    if let Some(ref sup) = *sg {
+                        let msnap = sup.get_snapshot();
+                        if let Ok(mut g) = snap_hw.lock() {
+                            let wov = g.wallet_overview.clone();
+                            g.mining = msnap;
+                            sync_wallet_confirmations(&mut g.mining.workers, &wov);
+                        }
+                    }
                 }
                 let interval = snap_hw
                     .lock()
@@ -428,11 +470,22 @@ impl EngineCoordinator {
         let snap_task = Arc::clone(&snapshot);
         let cancel_task = Arc::clone(&cancel_flag);
         let pause_task = Arc::clone(&pause_flag);
+        let sup_task = Arc::clone(&supervisor_slot);
+        let app_cfg_task = app_cfg.clone();
         let tx_self = tx.clone();
         let task_thread = thread::spawn(move || {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    EngineCommand::Shutdown => break,
+                    EngineCommand::Shutdown => {
+                        if let Some(mut sup) = sup_task.lock().ok().and_then(|mut g| g.take()) {
+                            sup.stop_gracefully();
+                            let msnap = sup.get_snapshot();
+                            if let Ok(mut g) = snap_task.lock() {
+                                g.mining = msnap;
+                            }
+                        }
+                        break;
+                    }
                     EngineCommand::TogglePause => {
                         let new_v = !pause_task.load(Ordering::Relaxed);
                         pause_task.store(new_v, Ordering::Release);
@@ -444,12 +497,42 @@ impl EngineCoordinator {
                             ));
                         }
                     }
-                    EngineCommand::CancelActive => {
+                    EngineCommand::CancelActive | EngineCommand::StopLiveMining => {
                         cancel_task.store(true, Ordering::Release);
                         randomx::miner::request_stop_signal();
-                        if let Ok(mut g) = snap_task.lock() {
+                        if let Some(mut sup) = sup_task.lock().ok().and_then(|mut g| g.take()) {
+                            sup.stop_gracefully();
+                            let msnap = sup.get_snapshot();
+                            if let Ok(mut g) = snap_task.lock() {
+                                g.mining = msnap;
+                                g.active_task = None;
+                                g.push_log(
+                                    "[STOP] Gracefully stopped live mining workers.".to_string(),
+                                );
+                            }
+                        } else if let Ok(mut g) = snap_task.lock() {
                             g.push_log("[STOP] Cancellation requested by operator.".to_string());
                         }
+                    }
+                    EngineCommand::StartDryRunMining => {
+                        start_tui_mining_session(
+                            &hw,
+                            &app_cfg_task,
+                            &snap_task,
+                            &sup_task,
+                            true,
+                            false,
+                        );
+                    }
+                    EngineCommand::StartAuthorizedLiveMining => {
+                        start_tui_mining_session(
+                            &hw,
+                            &app_cfg_task,
+                            &snap_task,
+                            &sup_task,
+                            false,
+                            true,
+                        );
                     }
                     EngineCommand::UpdateSettings(new_s) => {
                         if let Ok(mut g) = snap_task.lock() {
@@ -614,6 +697,10 @@ fn sample_hardware_into(snap_arc: &Arc<Mutex<EngineSnapshot>>) {
         g.gpu_vram_used_bytes = basic.gpu_vram_used_bytes;
         g.gpu_vram_free_bytes = basic.gpu_vram_free_bytes;
         g.gpu_throttle_label = ffi::cstr_from_ptr(&det.gpu_throttle_label);
+        g.process_rss_bytes = det.process_rss_bytes;
+        g.process_private_bytes = det.process_private_bytes;
+        g.cpu_sensor_status = ffi::cstr_from_ptr(&det.cpu_sensor_status);
+        g.gpu_sensor_status = ffi::cstr_from_ptr(&det.gpu_sensor_status);
 
         let cu = g.cpu_util_pct.round() as u64;
         let gt = g.gpu_temp_c.round() as u64;
@@ -624,6 +711,66 @@ fn sample_hardware_into(snap_arc: &Arc<Mutex<EngineSnapshot>>) {
         push_hist(&mut g.gpu_power_history, gp);
         push_hist(&mut g.ram_used_history, ru);
     }
+}
+
+pub fn verify_litecoin_block0_backends(hw: &ffi::OmniHashHardwareInfo) -> Result<String, String> {
+    const LTC_GENESIS_NONCE: u32 = 2_084_524_493;
+    const LTC_BLOCK_HASH_EXPECTED: &str =
+        "12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2";
+
+    let mut ltc_merkle =
+        ffi::hex_decode("97ddfbbae6be97fd6cdf3e7ca13232a3afff2353e29badfab7f73011edd4ced9")?;
+    ltc_merkle.reverse();
+    let mut ltc_hdr = [0u8; 80];
+    ltc_hdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+    ltc_hdr[36..68].copy_from_slice(&ltc_merkle);
+    ltc_hdr[68..72].copy_from_slice(&1_317_972_665u32.to_le_bytes());
+    ltc_hdr[72..76].copy_from_slice(&0x1e0f_fff0u32.to_le_bytes());
+    ltc_hdr[76..80].copy_from_slice(&LTC_GENESIS_NONCE.to_le_bytes());
+
+    let ltc_sha256d_hex = ffi::hex_encode_reversed(&crate::stratum::sha256d_bytes(&ltc_hdr));
+    if ltc_sha256d_hex != LTC_BLOCK_HASH_EXPECTED {
+        return Err(format!("LTC Genesis hash mismatch: {}", ltc_sha256d_hex));
+    }
+    let ltc_tgt = ffi::nbits_to_target_be(0x1e0f_fff0);
+    let mut cpu_sc_res = ffi::OmniHashResult::default();
+    unsafe {
+        ffi::omnihash_execute_cpu_scrypt_batch(
+            ltc_hdr.as_ptr(),
+            LTC_GENESIS_NONCE.wrapping_sub(5),
+            16,
+            ltc_tgt.as_ptr(),
+            0,
+            &mut cpu_sc_res,
+        );
+    }
+    if !cpu_sc_res.ok || !cpu_sc_res.target_found || cpu_sc_res.winning_nonce != LTC_GENESIS_NONCE {
+        return Err("CPU Scrypt Litecoin Block #0 search failed".to_string());
+    }
+    if hw.has_opencl_gpu {
+        let mut gpu_sc_res = ffi::OmniHashResult::default();
+        let ok = unsafe {
+            ffi::omnihash_execute_gpu_scrypt_batch(
+                ltc_hdr.as_ptr(),
+                LTC_GENESIS_NONCE.wrapping_sub(17),
+                64,
+                ltc_tgt.as_ptr(),
+                32,
+                0,
+                &mut gpu_sc_res,
+            )
+        };
+        if !ok
+            || !gpu_sc_res.ok
+            || !gpu_sc_res.target_found
+            || gpu_sc_res.winning_nonce != LTC_GENESIS_NONCE
+            || gpu_sc_res.last_hash != cpu_sc_res.last_hash
+        {
+            return Err("OpenCL GPU Scrypt Litecoin Block #0 mismatch vs CPU".to_string());
+        }
+        return Ok("CPU + OpenCL GPU Scrypt solved LTC Block #0 (nonce 2084524493)".to_string());
+    }
+    Ok("CPU Scrypt solved LTC Block #0 (nonce 2084524493; no OpenCL GPU)".to_string())
 }
 
 fn push_hist(vec: &mut Vec<u64>, val: u64) {
@@ -714,9 +861,12 @@ fn run_verification_pipeline(hw: &ffi::OmniHashHardwareInfo, snap: &Arc<Mutex<En
         });
     }
 
-    // 3. Monero RandomX Consensus Vectors (Light + optional Fast 2080 MiB Dataset)
+    // 3. Monero RandomX Consensus Vectors (Light + Fast 2080 MiB Dataset when RAM allows)
     let t1 = Instant::now();
-    match randomx::engine::verify_reference_vectors(false) {
+    let fast_eligible = randomx::engine::probe_hardware()
+        .map(|c| c.recommended_mem_mode == randomx::engine::OMNI_RX_MEM_FAST)
+        .unwrap_or(false);
+    match randomx::engine::verify_reference_vectors(fast_eligible) {
         Ok(rep) => {
             checks.push(VerificationCheck {
                 name: "Monero RandomX (Light Interp + JIT + Soft-AES + Commit)".to_string(),
@@ -724,23 +874,27 @@ fn run_verification_pipeline(hw: &ffi::OmniHashHardwareInfo, snap: &Arc<Mutex<En
                 duration_ms: t1.elapsed().as_millis() as u64,
                 detail: randomx::engine::cbuf_to_string(&rep.details),
             });
-            let rx_fast_status = randomx::engine::probe_hardware()
-                .map(|c| {
-                    if c.recommended_mem_mode == randomx::engine::OMNI_RX_MEM_FAST {
-                        CheckStatus::Pass
-                    } else {
-                        CheckStatus::Skipped
-                    }
-                })
-                .unwrap_or(CheckStatus::Unavailable);
+            let rx_fast_status = if rep.fast_mode_tested && rep.fast_mode_ok {
+                CheckStatus::Pass
+            } else if rep.fast_mode_tested {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Skipped
+            };
             checks.push(VerificationCheck {
-                name: "Monero RandomX Fast Mode (2,080 MiB Dataset Eligibility)".to_string(),
+                name: "Monero RandomX Fast Mode (2,080 MiB Dataset)".to_string(),
                 status: rx_fast_status,
-                duration_ms: 0,
-                detail: if rx_fast_status == CheckStatus::Pass {
-                    "Host RAM fits 2,080 MiB Fast Dataset".to_string()
+                duration_ms: if rep.fast_mode_tested {
+                    t1.elapsed().as_millis() as u64
                 } else {
-                    "Skipped Fast 2080 MiB allocation (Light fallback guard)".to_string()
+                    0
+                },
+                detail: if rx_fast_status == CheckStatus::Pass {
+                    "Verified 3/3 official vectors in 2,080 MiB Fast Dataset Mode".to_string()
+                } else if rx_fast_status == CheckStatus::Fail {
+                    "Fast Mode vector mismatch detected".to_string()
+                } else {
+                    "Skipped Fast 2,080 MiB allocation (Memory budget guard: >86% RAM or <1.5 GiB OS headroom)".to_string()
                 },
             });
         }
@@ -752,7 +906,7 @@ fn run_verification_pipeline(hw: &ffi::OmniHashHardwareInfo, snap: &Arc<Mutex<En
         }),
     }
 
-    // 3. Litecoin Scrypt RFC 7914 & Block #0
+    // 3. Litecoin Scrypt RFC 7914 & Litecoin Block #0 PoW Solver
     let t2 = Instant::now();
     let mut kdf = [0u8; 64];
     unsafe {
@@ -768,20 +922,33 @@ fn run_verification_pipeline(hw: &ffi::OmniHashHardwareInfo, snap: &Arc<Mutex<En
             64,
         );
     }
-    let ltc_ok = ffi::hex_encode(&kdf[..8]) == "fdbabe1c9d347200";
+    let ltc_kdf_ok = ffi::hex_encode(&kdf[..8]) == "fdbabe1c9d347200";
     checks.push(VerificationCheck {
         name: "Litecoin Scrypt-1024-1-1 (RFC 7914 KDF)".to_string(),
-        status: if ltc_ok {
+        status: if ltc_kdf_ok {
             CheckStatus::Pass
         } else {
             CheckStatus::Fail
         },
         duration_ms: t2.elapsed().as_millis() as u64,
-        detail: if ltc_ok {
+        detail: if ltc_kdf_ok {
             "RFC 7914 vector verified".to_string()
         } else {
             "Vector mismatch".to_string()
         },
+    });
+
+    let t2b = Instant::now();
+    let ltc_blk0_res = verify_litecoin_block0_backends(hw);
+    checks.push(VerificationCheck {
+        name: "Litecoin Block #0 Scrypt Solver (CPU + OpenCL GPU)".to_string(),
+        status: if ltc_blk0_res.is_ok() {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
+        },
+        duration_ms: t2b.elapsed().as_millis() as u64,
+        detail: ltc_blk0_res.unwrap_or_else(|e| e),
     });
 
     // 4. Blake2b RFC 7693
@@ -1018,7 +1185,17 @@ fn run_unified_pipeline(
     }
 
     if let Ok(mut g) = snap.lock() {
-        g.run_all_stage = "4/4 Exporting Reproducible Snapshot Reports".to_string();
+        g.run_all_stage = "4/4 Exporting Snapshot & Validating Mining Targets".to_string();
+        g.mining.benchmark_btc_hs = g.btc_measured_mhs * 1e6;
+        g.mining.benchmark_xmr_hs = g.xmr_measured_hs;
+        g.mining.benchmark_ltc_hs = g.ltc_measured_khs * 1e3;
+    }
+    if let Ok(cfg) = OmniConfig::load(None) {
+        let (_targets, mut workers) = discover_mining_targets(hw, &cfg, &RunAllOptions::default());
+        if let Ok(mut g) = snap.lock() {
+            sync_wallet_confirmations(&mut workers, &g.wallet_overview);
+            g.mining.workers = workers;
+        }
     }
     let sc = snap.lock().ok().map(|g| g.clone());
     if let Some(sc) = sc {
@@ -1030,6 +1207,76 @@ fn run_unified_pipeline(
     }
 
     finish_run_all(snap, "COMPLETE (All checks & calibration passed)");
+}
+
+fn start_tui_mining_session(
+    hw: &ffi::OmniHashHardwareInfo,
+    app_cfg: &OmniConfig,
+    snap: &Arc<Mutex<EngineSnapshot>>,
+    sup_slot: &Arc<Mutex<Option<LiveMiningSupervisor>>>,
+    dry_run: bool,
+    authorized: bool,
+) {
+    if let Some(mut old) = sup_slot.lock().ok().and_then(|mut g| g.take()) {
+        old.stop_gracefully();
+    }
+    crate::mining_engine::clear_global_stop_all();
+    let opts = RunAllOptions {
+        tui: true,
+        dry_run,
+        device_mode: MiningDeviceMode::CpuPlusGpu,
+        authorize_live: authorized,
+        ..Default::default()
+    };
+    let (targets, workers) = discover_mining_targets(hw, app_cfg, &opts);
+    let sc = snap.lock().ok().map(|g| g.clone());
+    let Some(sc) = sc else { return };
+    if targets.is_empty() {
+        if let Ok(mut g) = snap.lock() {
+            g.mining.workers = workers;
+            g.mining.session_status = "IDLE (NO CONFIGURED LIVE POOLS)".to_string();
+            g.push_log("[MINING] No eligible configured pools found; press [D] for --dry-run local sim or configure wallets.".to_string());
+        }
+        return;
+    }
+    let benches = (
+        sc.btc_measured_mhs * 1e6,
+        sc.xmr_measured_hs,
+        sc.ltc_measured_khs * 1e3,
+    );
+    match LiveMiningSupervisor::start(
+        hw,
+        app_cfg,
+        &opts,
+        targets,
+        workers,
+        LiveMiningLaunchCtx {
+            benchmarks: benches,
+            net_metrics: sc.networks,
+            wallet_ov: sc.wallet_overview,
+            authorized,
+        },
+    ) {
+        Ok(sup) => {
+            let init_m = sup.get_snapshot();
+            if let Ok(mut g) = sup_slot.lock() {
+                *g = Some(sup);
+            }
+            if let Ok(mut g) = snap.lock() {
+                g.mining = init_m;
+                g.push_log(if dry_run {
+                    "[MINING] Started local --dry-run continuous mining simulator.".to_string()
+                } else {
+                    "[MINING] Authorized live pool mining session started.".to_string()
+                });
+            }
+        }
+        Err(e) => {
+            if let Ok(mut g) = snap.lock() {
+                g.push_log(format!("[ERROR] Failed starting mining supervisor: {}", e));
+            }
+        }
+    }
 }
 
 fn finish_run_all(snap: &Arc<Mutex<EngineSnapshot>>, stage: &str) {

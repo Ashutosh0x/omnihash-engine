@@ -1,10 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{config, ffi, wallet};
 
@@ -44,6 +45,85 @@ pub struct MoneroPoolStats {
     pub avg_hashrate_hs: f64,
     pub last_difficulty: u64,
     pub estimated_xmr_reward: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MoneroLiveState {
+    pub connected: bool,
+    pub status: String,
+    pub pool_endpoint: String,
+    pub latency_ms: Option<u64>,
+    pub worker_label: String,
+    pub current_job_id: String,
+    pub job_received_unix: u64,
+    pub block_height: u64,
+    pub seed_hash_hex: String,
+    pub nonce_range: String,
+    pub pool_difficulty: u64,
+    pub actual_mode: String,
+    pub hashes_computed: u64,
+    pub avg_hashrate_hs: f64,
+    pub live_hashrate_hs: f64,
+    pub peak_hashrate_hs: f64,
+    pub pool_reported_hashrate_hs: Option<f64>,
+    pub shares_found: u64,
+    pub shares_submitted: u64,
+    pub shares_accepted: u64,
+    pub shares_rejected: u64,
+    pub shares_stale: u64,
+    pub reconnects: u32,
+    pub failover_count: u32,
+    pub last_accepted_unix: Option<u64>,
+    pub estimated_xmr_reward: f64,
+    pub events: Vec<(u64, String, String)>,
+}
+
+#[derive(Clone)]
+pub struct MoneroSessionControl {
+    pub stop_flag: Arc<AtomicBool>,
+    pub state: Arc<Mutex<MoneroLiveState>>,
+    pub quiet_console: bool,
+    pub max_cpu_temp_c: f64,
+    pub cpu_affinity_offset: usize,
+    pub backup_pools: Vec<(String, u16, bool)>,
+    pub max_job_age_secs: u64,
+    pub retry_base_ms: u64,
+    pub retry_max_ms: u64,
+}
+
+impl Default for MoneroSessionControl {
+    fn default() -> Self {
+        Self {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(MoneroLiveState::default())),
+            quiet_console: false,
+            max_cpu_temp_c: 90.0,
+            cpu_affinity_offset: 0,
+            backup_pools: Vec::new(),
+            max_job_age_secs: 300,
+            retry_base_ms: 500,
+            retry_max_ms: 15_000,
+        }
+    }
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn push_xmr_event(ctrl: &Option<MoneroSessionControl>, tag: &str, msg: String) {
+    if let Some(ref c) = ctrl {
+        if let Ok(mut g) = c.state.lock() {
+            g.events.push((unix_secs_now(), tag.to_string(), msg));
+            if g.events.len() > 256 {
+                let extra = g.events.len() - 256;
+                g.events.drain(..extra);
+            }
+        }
+    }
 }
 
 pub struct MoneroPoolSessionConfig<'a> {
@@ -261,8 +341,15 @@ fn escape_json_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn drain_xmr_buffered_line(buf: &mut Vec<u8>) -> Option<String> {
+    buf.iter().position(|&b| b == b'\n').map(|pos| {
+        let chunk: Vec<u8> = buf.drain(..=pos).collect();
+        String::from_utf8_lossy(&chunk).trim().to_string()
+    })
+}
+
 enum PoolStream {
-    Plain(BufReader<TcpStream>, TcpStream),
+    Plain(TcpStream, Vec<u8>),
     Tls(TlsConn),
 }
 
@@ -315,18 +402,17 @@ impl PoolStream {
                 .map_err(|e| format!("TCP connect {}:{} failed: {}", host, port, e))?;
             let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            let cloned = stream
-                .try_clone()
-                .map_err(|e| format!("TCP clone failed: {}", e))?;
-            Ok(Self::Plain(BufReader::new(cloned), stream))
+            Ok(Self::Plain(stream, Vec::new()))
         }
     }
 
     fn send_line(&mut self, line: &str) -> Result<(), String> {
         match self {
-            Self::Plain(_, wr) => wr
-                .write_all(line.as_bytes())
-                .map_err(|e| format!("Pool write error: {}", e)),
+            Self::Plain(wr, _) => {
+                wr.write_all(line.as_bytes())
+                    .map_err(|e| format!("Pool write error: {}", e))?;
+                wr.flush().map_err(|e| format!("Pool flush error: {}", e))
+            }
             Self::Tls(tls) => {
                 let bytes = line.as_bytes();
                 let sent = unsafe {
@@ -343,11 +429,17 @@ impl PoolStream {
 
     fn try_read_line(&mut self) -> Result<Option<String>, String> {
         match self {
-            Self::Plain(reader, _) => {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
+            Self::Plain(sock, buf) => {
+                if let Some(line) = drain_xmr_buffered_line(buf) {
+                    return Ok(Some(line));
+                }
+                let mut tmp = [0u8; 4096];
+                match sock.read(&mut tmp) {
                     Ok(0) => Err("Pool closed TCP connection".to_string()),
-                    Ok(_) => Ok(Some(line.trim().to_string())),
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        Ok(drain_xmr_buffered_line(buf))
+                    }
                     Err(ref e)
                         if e.kind() == std::io::ErrorKind::WouldBlock
                             || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -358,9 +450,15 @@ impl PoolStream {
                 }
             }
             Self::Tls(tls) => {
-                if let Some(pos) = tls.pending.iter().position(|&b| b == b'\n') {
-                    let chunk: Vec<u8> = tls.pending.drain(..=pos).collect();
-                    return Ok(Some(String::from_utf8_lossy(&chunk).trim().to_string()));
+                if let Some(line) = drain_xmr_buffered_line(&mut tls.pending) {
+                    return Ok(Some(line));
+                }
+                let ready = unsafe { ffi::omnihash_tls_poll_readable(tls.handle, 50) };
+                if ready == 0 {
+                    return Ok(None);
+                }
+                if ready < 0 {
+                    return Err("TLS poll error".to_string());
                 }
                 let mut tmp = [0u8; 4096];
                 let n = unsafe {
@@ -373,11 +471,7 @@ impl PoolStream {
                     return Err(format!("TLS read error ({})", n));
                 }
                 tls.pending.extend_from_slice(&tmp[..n as usize]);
-                if let Some(pos) = tls.pending.iter().position(|&b| b == b'\n') {
-                    let chunk: Vec<u8> = tls.pending.drain(..=pos).collect();
-                    return Ok(Some(String::from_utf8_lossy(&chunk).trim().to_string()));
-                }
-                Ok(None)
+                Ok(drain_xmr_buffered_line(&mut tls.pending))
             }
         }
     }
@@ -388,15 +482,36 @@ pub fn run_monero_pool_session(
     cfg: &RandomXConfig,
     sess: &MoneroPoolSessionConfig,
 ) -> Result<MoneroPoolStats, String> {
+    run_monero_pool_session_with_control(hw, cfg, sess, None)
+}
+
+pub fn run_monero_pool_session_with_control(
+    hw: &ffi::OmniHashHardwareInfo,
+    cfg: &RandomXConfig,
+    sess: &MoneroPoolSessionConfig,
+    ctrl: Option<MoneroSessionControl>,
+) -> Result<MoneroPoolStats, String> {
+    let quiet = ctrl.as_ref().map(|c| c.quiet_console).unwrap_or(false);
     cfg.validate()?;
     validate_mining_credentials_safe(sess.login, sess.pass)?;
     if !sess.is_local_test {
         let val = validate_public_monero_login_address(sess.login, sess.env, Some(hw))?;
-        println!(
-            "[XMR Wallet Verified] {} ({}) | Login={}",
-            val.address_type,
-            sess.env.code(),
-            config::redact_credential(sess.login)
+        if !quiet {
+            println!(
+                "[XMR Wallet Verified] {} ({}) | Login={}",
+                val.address_type,
+                sess.env.code(),
+                config::redact_credential(sess.login)
+            );
+        }
+        push_xmr_event(
+            &ctrl,
+            "INFO",
+            format!(
+                "XMR payout identity validated ({}, {})",
+                val.address_type,
+                config::redact_credential(sess.login)
+            ),
         );
     }
 
@@ -404,25 +519,90 @@ pub fn run_monero_pool_session(
     let plan = build_thread_plan(cfg.threads, &caps);
     clear_stop_signal();
 
-    println!(
-        "[Monero RandomX Pool Client] Target={}:{} (TLS={}) | Mode={} | Threads={} ({}P+{}SMT)",
-        sess.host,
-        sess.port,
-        sess.use_tls,
-        cfg.mem_mode.as_str(),
-        plan.active_threads,
-        plan.physical_workers,
-        plan.smt_workers
+    let worker_desc = format!(
+        "CPU-01..{:02} ({}P+{}SMT)",
+        plan.active_threads, plan.physical_workers, plan.smt_workers
     );
+    if !quiet {
+        println!(
+            "[Monero RandomX Pool Client] Target={}:{} (TLS={}) | Mode={} | Threads={} ({}P+{}SMT)",
+            sess.host,
+            sess.port,
+            sess.use_tls,
+            cfg.mem_mode.as_str(),
+            plan.active_threads,
+            plan.physical_workers,
+            plan.smt_workers
+        );
+    }
+    if let Some(ref c) = ctrl {
+        if let Ok(mut g) = c.state.lock() {
+            g.pool_endpoint = format!("{}:{} (TLS={})", sess.host, sess.port, sess.use_tls);
+            g.worker_label = worker_desc.clone();
+            g.status = "CONNECTING".to_string();
+        }
+    }
 
     let mut stats = MoneroPoolStats::default();
+    if let Some(ref c) = ctrl {
+        if let Ok(g) = c.state.lock() {
+            stats.total_hashes = g.hashes_computed;
+            stats.shares_submitted = g.shares_submitted;
+            stats.shares_accepted = g.shares_accepted;
+            stats.shares_rejected = g.shares_rejected;
+            stats.shares_stale = g.shares_stale;
+            stats.reconnects = g.reconnects;
+            stats.estimated_xmr_reward = g.estimated_xmr_reward;
+        }
+    }
     let session_start = Instant::now();
     let mut cached_ctx: Option<Arc<RandomXContext>> = None;
     let mut attempt = 0u32;
+    let mut ep_idx = 0usize;
+    let mut endpoints: Vec<(String, u16, bool)> =
+        vec![(sess.host.to_string(), sess.port, sess.use_tls)];
+    if let Some(ref c) = ctrl {
+        for b in &c.backup_pools {
+            if !b.0.trim().is_empty() && b.1 > 0 {
+                endpoints.push(b.clone());
+            }
+        }
+    }
+    let aff_offset = ctrl
+        .as_ref()
+        .map(|c| c.cpu_affinity_offset)
+        .filter(|&v| v > 0)
+        .unwrap_or(cfg.cpu_affinity_offset);
+    let max_job_age_secs = ctrl.as_ref().map(|c| c.max_job_age_secs).unwrap_or(300);
+    let retry_base_ms = ctrl
+        .as_ref()
+        .map(|c| c.retry_base_ms.max(100))
+        .unwrap_or(500);
+    let retry_max_ms = ctrl
+        .as_ref()
+        .map(|c| c.retry_max_ms.max(500))
+        .unwrap_or(15_000);
+    let prior_hashes = stats.total_hashes;
+    let mut window_samples: Vec<(u64, u64)> = vec![(0, prior_hashes)];
+    let mut last_nonce_cursor: u32 = 0;
+
+    let is_stopped = |c: &Option<MoneroSessionControl>| -> bool {
+        check_external_stop_requested()
+            || c.as_ref()
+                .map(|x| x.stop_flag.load(Ordering::Acquire))
+                .unwrap_or(false)
+    };
 
     loop {
-        if check_external_stop_requested() {
-            println!("[STOP] Operator stop signal detected; terminating pool client cleanly.");
+        if is_stopped(&ctrl) {
+            if !quiet {
+                println!("[STOP] Operator stop signal detected; terminating pool client cleanly.");
+            }
+            push_xmr_event(
+                &ctrl,
+                "STOP",
+                "Operator stop requested for RandomX worker".to_string(),
+            );
             break;
         }
         if sess.max_duration_secs > 0 && session_start.elapsed().as_secs() >= sess.max_duration_secs
@@ -434,30 +614,82 @@ pub fn run_monero_pool_session(
         }
 
         attempt += 1;
-        let mut conn = match PoolStream::connect(sess.host, sess.port, sess.use_tls) {
+        let (ref cur_host, cur_port, cur_tls) = endpoints[ep_idx % endpoints.len()];
+        if let Some(ref c) = ctrl {
+            if let Ok(mut g) = c.state.lock() {
+                g.pool_endpoint = format!("{}:{} (TLS={})", cur_host, cur_port, cur_tls);
+            }
+        }
+        let conn_t0 = Instant::now();
+        let mut conn = match PoolStream::connect(cur_host, cur_port, cur_tls) {
             Ok(s) => s,
             Err(e) => {
                 stats.reconnects += 1;
-                if attempt >= 4 {
+                let switched = if endpoints.len() > 1 {
+                    ep_idx = (ep_idx + 1) % endpoints.len();
+                    true
+                } else {
+                    false
+                };
+                push_xmr_event(
+                    &ctrl,
+                    "WARN",
+                    format!(
+                        "Monero pool connect failed ({}): {}{}",
+                        cur_host,
+                        e,
+                        if switched {
+                            " — rotating to failover pool"
+                        } else {
+                            " — retrying"
+                        }
+                    ),
+                );
+                if let Some(ref c) = ctrl {
+                    if let Ok(mut g) = c.state.lock() {
+                        g.connected = false;
+                        g.status = "RECONNECTING".to_string();
+                        g.reconnects = stats.reconnects;
+                        if switched {
+                            g.failover_count += 1;
+                        }
+                    }
+                }
+                if ctrl.is_none() && attempt >= 4 {
                     return Err(e);
                 }
-                let backoff_ms = 500u64 * (1u64 << attempt.min(4));
-                println!("[RECONNECT] {} — retrying in {} ms", e, backoff_ms);
-                thread::sleep(Duration::from_millis(backoff_ms));
+                let backoff_ms =
+                    (retry_base_ms.saturating_mul(1u64 << attempt.min(5))).min(retry_max_ms);
+                if !quiet {
+                    println!("[RECONNECT] {} — retrying in {} ms", e, backoff_ms);
+                }
+                let mut slept = 0u64;
+                while slept < backoff_ms && !is_stopped(&ctrl) {
+                    thread::sleep(Duration::from_millis(50));
+                    slept += 50;
+                }
                 continue;
             }
         };
         stats.connected_sessions += 1;
 
         let mut req_id = 1u64;
-        conn.send_line(&build_login_json(req_id, sess.login, sess.pass))?;
+        if let Err(e) = conn.send_line(&build_login_json(req_id, sess.login, sess.pass)) {
+            stats.reconnects += 1;
+            push_xmr_event(
+                &ctrl,
+                "WARN",
+                format!("Monero pool login write failed: {}", e),
+            );
+            continue;
+        }
         req_id += 1;
 
         // Wait up to 6s for login result
         let login_deadline = Instant::now() + Duration::from_secs(6);
         let mut session_id = String::new();
         let mut initial_job: Option<MoneroJob> = None;
-        while Instant::now() < login_deadline {
+        while Instant::now() < login_deadline && !is_stopped(&ctrl) {
             match conn.try_read_line() {
                 Ok(Some(line)) if !line.is_empty() => {
                     if line.contains("\"id\":1") || line.contains("\"result\"") {
@@ -469,7 +701,10 @@ pub fn run_monero_pool_session(
                 }
                 Ok(_) => thread::sleep(Duration::from_millis(20)),
                 Err(e) => {
-                    println!("[POOL DISCONNECT] {}", e);
+                    if !quiet {
+                        println!("[POOL DISCONNECT] {}", e);
+                    }
+                    push_xmr_event(&ctrl, "WARN", format!("Pool login disconnected: {}", e));
                     break;
                 }
             }
@@ -478,11 +713,28 @@ pub fn run_monero_pool_session(
             stats.reconnects += 1;
             continue;
         }
+        let rtt_ms = conn_t0.elapsed().as_millis() as u64;
+        push_xmr_event(
+            &ctrl,
+            "INFO",
+            format!(
+                "RandomX pool connection established ({}:{}, {} ms)",
+                cur_host, cur_port, rtt_ms
+            ),
+        );
+        if let Some(ref c) = ctrl {
+            if let Ok(mut g) = c.state.lock() {
+                g.connected = true;
+                g.status = "RUNNING".to_string();
+                g.latency_ms = Some(rtt_ms);
+                g.reconnects = stats.reconnects;
+            }
+        }
 
         let current_job: Arc<Mutex<Option<MoneroJob>>> = Arc::new(Mutex::new(initial_job.clone()));
         let active_epoch = Arc::new(AtomicU64::new(1));
         let stop_workers = Arc::new(AtomicU32::new(0));
-        let hash_counter = Arc::new(AtomicU64::new(0));
+        let hash_counter = Arc::new(AtomicU64::new(stats.total_hashes));
         let (share_tx, share_rx) = std::sync::mpsc::channel::<(String, u32, [u8; 32], u64)>();
 
         if let Some(ref j) = initial_job {
@@ -506,20 +758,50 @@ pub fn run_monero_pool_session(
                     allow_fallback: cfg.allow_fallback,
                     init_threads: caps.physical_cores.max(1),
                 })?;
-                println!(
-                    "[RANDOMX EPOCH] Height={} Algo={} Target={} Seed={}.. | {} {} | Cache={:.1}ms Dataset={:.1}ms",
-                    j.height,
-                    j.algo,
-                    j.target_hex,
-                    &j.seed_hash_hex[..16.min(j.seed_hash_hex.len())],
-                    ctx.actual_mode_label(),
-                    ctx.actual_exec_label(),
-                    ctx.report.cache_init_ms,
-                    ctx.report.dataset_init_ms
-                );
+                if !quiet {
+                    println!(
+                        "[RANDOMX EPOCH] Height={} Algo={} Target={} Seed={}.. | {} {} | Cache={:.1}ms Dataset={:.1}ms",
+                        j.height,
+                        j.algo,
+                        j.target_hex,
+                        &j.seed_hash_hex[..16.min(j.seed_hash_hex.len())],
+                        ctx.actual_mode_label(),
+                        ctx.actual_exec_label(),
+                        ctx.report.cache_init_ms,
+                        ctx.report.dataset_init_ms
+                    );
+                }
+                if let Some(ref c) = ctrl {
+                    if let Ok(mut g) = c.state.lock() {
+                        g.actual_mode =
+                            format!("{} {}", ctx.actual_mode_label(), ctx.actual_exec_label());
+                    }
+                }
                 cached_ctx = Some(ctx);
             }
+            push_xmr_event(
+                &ctrl,
+                "INFO",
+                format!(
+                    "RandomX mining job received: {} (Height={}, Diff={})",
+                    j.job_id, j.height, j.effective_difficulty
+                ),
+            );
+            if let Some(ref c) = ctrl {
+                if let Ok(mut g) = c.state.lock() {
+                    g.current_job_id = j.job_id.clone();
+                    g.job_received_unix = unix_secs_now();
+                    g.block_height = j.height;
+                    g.seed_hash_hex = j.seed_hash_hex.clone();
+                    g.pool_difficulty = j.effective_difficulty;
+                }
+            }
         }
+        push_xmr_event(
+            &ctrl,
+            "INFO",
+            format!("Workers {} started for RandomX rx/0", worker_desc),
+        );
 
         let ctx_slot: Arc<Mutex<Option<Arc<RandomXContext>>>> =
             Arc::new(Mutex::new(cached_ctx.clone()));
@@ -534,54 +816,79 @@ pub fn run_monero_pool_session(
             let tx = share_tx.clone();
             let aes_mode = cfg.aes_mode;
             let batch = cfg.batch_nonces;
+            let ctrl_c = ctrl.clone();
+            let pin_slot = tid + aff_offset;
 
             worker_handles.push(thread::spawn(move || {
-                pin_worker_physical_first(tid);
+                pin_worker_physical_first(pin_slot);
                 let mut local_epoch = 0u64;
                 let mut local_vm: Option<RandomXVm> = None;
                 let mut nonce = (tid as u32).wrapping_mul(0x1000_0000);
+                let mut panics = 0u32;
 
-                while stop_arc.load(Ordering::Relaxed) == 0 {
-                    let job_opt = job_arc.lock().ok().and_then(|g| g.clone());
-                    let job = match job_opt {
-                        Some(j) => j,
-                        None => {
-                            thread::sleep(Duration::from_millis(25));
-                            continue;
+                while stop_arc.load(Ordering::Relaxed) == 0 && panics < 3 {
+                    let res_pan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        while stop_arc.load(Ordering::Relaxed) == 0 {
+                            let job_opt = job_arc.lock().ok().and_then(|g| g.clone());
+                            let job = match job_opt {
+                                Some(j) => j,
+                                None => {
+                                    thread::sleep(Duration::from_millis(25));
+                                    continue;
+                                }
+                            };
+
+                            let ep = epoch_arc.load(Ordering::Acquire);
+                            if ep != local_epoch || local_vm.is_none() {
+                                local_vm = None;
+                                let ctx_opt = ctx_arc.lock().ok().and_then(|g| g.clone());
+                                if let Some(ctx) = ctx_opt {
+                                    if let Ok(vm) = RandomXVm::create(ctx, aes_mode) {
+                                        local_vm = Some(vm);
+                                        local_epoch = ep;
+                                    }
+                                }
+                                if local_vm.is_none() {
+                                    thread::sleep(Duration::from_millis(25));
+                                    continue;
+                                }
+                            }
+
+                            if let Some(ref mut vm) = local_vm {
+                                if let Ok(res) = vm.mine_batch(
+                                    &job.blob,
+                                    39,
+                                    nonce,
+                                    batch,
+                                    job.target64,
+                                    &stop_arc,
+                                ) {
+                                    hashes_arc.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                                    if res.share_found {
+                                        let _ = tx.send((
+                                            job.job_id.clone(),
+                                            res.winning_nonce,
+                                            res.winning_hash,
+                                            job.effective_difficulty,
+                                        ));
+                                    }
+                                }
+                                nonce = nonce.wrapping_add(batch);
+                            }
                         }
-                    };
-
-                    let ep = epoch_arc.load(Ordering::Acquire);
-                    if ep != local_epoch || local_vm.is_none() {
+                    }));
+                    if res_pan.is_err() {
+                        panics += 1;
                         local_vm = None;
-                        let ctx_opt = ctx_arc.lock().ok().and_then(|g| g.clone());
-                        if let Some(ctx) = ctx_opt {
-                            if let Ok(vm) = RandomXVm::create(ctx, aes_mode) {
-                                local_vm = Some(vm);
-                                local_epoch = ep;
-                            }
-                        }
-                        if local_vm.is_none() {
-                            thread::sleep(Duration::from_millis(25));
-                            continue;
-                        }
-                    }
-
-                    if let Some(ref mut vm) = local_vm {
-                        if let Ok(res) =
-                            vm.mine_batch(&job.blob, 39, nonce, batch, job.target64, &stop_arc)
-                        {
-                            hashes_arc.fetch_add(res.hashes_completed, Ordering::Relaxed);
-                            if res.share_found {
-                                let _ = tx.send((
-                                    job.job_id.clone(),
-                                    res.winning_nonce,
-                                    res.winning_hash,
-                                    job.effective_difficulty,
-                                ));
-                            }
-                        }
-                        nonce = nonce.wrapping_add(batch);
+                        push_xmr_event(
+                            &ctrl_c,
+                            "WARN",
+                            format!(
+                                "RandomX worker thread {} recovered after panic ({}/3)",
+                                tid, panics
+                            ),
+                        );
+                        thread::sleep(Duration::from_millis(100));
                     }
                 }
             }));
@@ -590,11 +897,21 @@ pub fn run_monero_pool_session(
 
         let mut last_keepalive = Instant::now();
         let mut last_telemetry = Instant::now();
+        let mut last_ui_sync = Instant::now();
+        let mut last_mining_log = Instant::now();
+        let mut job_received_at = Instant::now();
+        let mut pending_submits: HashMap<u64, u64> = HashMap::new();
+        let mut seen_shares: HashSet<(String, u32)> = HashSet::new();
         let mut injected_bad = false;
         let mut reconnect_needed = false;
 
         loop {
-            if check_external_stop_requested() {
+            if is_stopped(&ctrl) {
+                push_xmr_event(
+                    &ctrl,
+                    "STOP",
+                    "Stop signal received; stopping RandomX workers".to_string(),
+                );
                 break;
             }
             if sess.max_duration_secs > 0
@@ -630,47 +947,141 @@ pub fn run_monero_pool_session(
                                         init_threads: caps.physical_cores.max(1),
                                     })?;
                                 stats.epoch_switches += 1;
-                                println!(
-                                    "[EPOCH SWITCH] New seed={}.. | {} | Cache={:.1}ms Dataset={:.1}ms",
-                                    &job.seed_hash_hex[..16.min(job.seed_hash_hex.len())],
-                                    new_ctx.actual_mode_label(),
-                                    new_ctx.report.cache_init_ms,
-                                    new_ctx.report.dataset_init_ms
+                                if !quiet {
+                                    println!(
+                                        "[EPOCH SWITCH] New seed={}.. | {} | Cache={:.1}ms Dataset={:.1}ms",
+                                        &job.seed_hash_hex[..16.min(job.seed_hash_hex.len())],
+                                        new_ctx.actual_mode_label(),
+                                        new_ctx.report.cache_init_ms,
+                                        new_ctx.report.dataset_init_ms
+                                    );
+                                }
+                                push_xmr_event(
+                                    &ctrl,
+                                    "INFO",
+                                    format!(
+                                        "RandomX epoch switch -> seed={}.. ({})",
+                                        &job.seed_hash_hex[..16.min(job.seed_hash_hex.len())],
+                                        new_ctx.actual_mode_label()
+                                    ),
                                 );
+                                if let Some(ref c) = ctrl {
+                                    if let Ok(mut g) = c.state.lock() {
+                                        g.actual_mode = format!(
+                                            "{} {}",
+                                            new_ctx.actual_mode_label(),
+                                            new_ctx.actual_exec_label()
+                                        );
+                                    }
+                                }
                                 cached_ctx = Some(Arc::clone(&new_ctx));
                                 if let Ok(mut guard) = ctx_slot.lock() {
                                     *guard = Some(new_ctx);
                                 }
                                 active_epoch.fetch_add(1, Ordering::Release);
                             }
+                            push_xmr_event(
+                                &ctrl,
+                                "INFO",
+                                format!(
+                                    "RandomX job updated: {} (Height={}, Diff={})",
+                                    job.job_id, job.height, job.effective_difficulty
+                                ),
+                            );
+                            if let Some(ref c) = ctrl {
+                                if let Ok(mut g) = c.state.lock() {
+                                    g.current_job_id = job.job_id.clone();
+                                    g.job_received_unix = unix_secs_now();
+                                    g.block_height = job.height;
+                                    g.seed_hash_hex = job.seed_hash_hex.clone();
+                                    g.pool_difficulty = job.effective_difficulty;
+                                }
+                            }
+                            job_received_at = Instant::now();
                             if let Ok(mut g) = current_job.lock() {
                                 *g = Some(job);
                             }
                         } else if line.contains("\"status\":\"OK\"") {
                             stats.shares_accepted += 1;
-                            println!(
-                                "[POOL ACCEPTED] accepted={} rejected={}",
-                                stats.shares_accepted, stats.shares_rejected
+                            let reply_id = extract_json_u64(&line, "id");
+                            let credited_diff = reply_id
+                                .and_then(|id| pending_submits.remove(&id))
+                                .unwrap_or(stats.last_difficulty);
+                            let net_diff = sess.network_diff_hint.max(1.0);
+                            // Credit unconfirmed pool estimate strictly after pool confirms ACCEPT
+                            let est = ((credited_diff as f64) / net_diff) * 0.6;
+                            stats.estimated_xmr_reward += est;
+                            if !quiet {
+                                println!(
+                                    "[POOL ACCEPTED] accepted={} rejected={}",
+                                    stats.shares_accepted, stats.shares_rejected
+                                );
+                            }
+                            push_xmr_event(
+                                &ctrl,
+                                "ACCEPT",
+                                format!(
+                                    "Pool confirmed RandomX share (accepted={}, rejected={})",
+                                    stats.shares_accepted, stats.shares_rejected
+                                ),
                             );
+                            if let Some(ref c) = ctrl {
+                                if let Ok(mut g) = c.state.lock() {
+                                    g.shares_accepted = stats.shares_accepted;
+                                    g.last_accepted_unix = Some(unix_secs_now());
+                                    g.estimated_xmr_reward = stats.estimated_xmr_reward;
+                                }
+                            }
                         } else if line.contains("\"error\"") && !line.contains("\"error\":null") {
+                            if let Some(id) = extract_json_u64(&line, "id") {
+                                pending_submits.remove(&id);
+                            }
                             let msg = extract_json_str(&line, "message")
                                 .unwrap_or_else(|| "Pool error".to_string());
                             if msg.to_ascii_lowercase().contains("stale")
                                 || msg.to_ascii_lowercase().contains("expired")
                             {
                                 stats.shares_stale += 1;
+                                push_xmr_event(
+                                    &ctrl,
+                                    "STALE",
+                                    format!("RandomX stale share: {}", msg),
+                                );
                             } else {
                                 stats.shares_rejected += 1;
+                                push_xmr_event(
+                                    &ctrl,
+                                    "REJECT",
+                                    format!("RandomX share rejected: {}", msg),
+                                );
                             }
-                            println!("[POOL REJECTED] {}", msg);
+                            if !quiet {
+                                println!("[POOL REJECTED] {}", msg);
+                            }
+                            if let Some(ref c) = ctrl {
+                                if let Ok(mut g) = c.state.lock() {
+                                    g.shares_rejected = stats.shares_rejected;
+                                    g.shares_stale = stats.shares_stale;
+                                }
+                            }
                         }
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                     Err(e) => {
-                        println!("[POOL DISCONNECT] {}", e);
+                        if !quiet {
+                            println!("[POOL DISCONNECT] {}", e);
+                        }
                         stats.reconnects += 1;
                         reconnect_needed = true;
+                        push_xmr_event(&ctrl, "WARN", format!("Monero pool disconnected: {}", e));
+                        if let Some(ref c) = ctrl {
+                            if let Ok(mut g) = c.state.lock() {
+                                g.connected = false;
+                                g.status = "RECONNECTING".to_string();
+                                g.reconnects = stats.reconnects;
+                            }
+                        }
                         break;
                     }
                 }
@@ -679,8 +1090,59 @@ pub fn run_monero_pool_session(
                 break;
             }
 
-            // Flush solved shares
+            // Flush solved shares with duplicate suppression and job expiration guards
             while let Ok((job_id, nonce, hash, share_diff)) = share_rx.try_recv() {
+                last_nonce_cursor = nonce;
+                if let Some(ref c) = ctrl {
+                    if let Ok(mut g) = c.state.lock() {
+                        g.shares_found += 1;
+                    }
+                }
+                if seen_shares.len() > 4096 {
+                    seen_shares.clear();
+                }
+                if !seen_shares.insert((job_id.clone(), nonce)) {
+                    stats.shares_stale += 1;
+                    push_xmr_event(
+                        &ctrl,
+                        "STALE",
+                        format!(
+                            "Duplicate RandomX share suppressed (job={}, nonce=0x{:08x})",
+                            job_id, nonce
+                        ),
+                    );
+                    if let Some(ref c) = ctrl {
+                        if let Ok(mut g) = c.state.lock() {
+                            g.shares_stale = stats.shares_stale;
+                        }
+                    }
+                    continue;
+                }
+                if max_job_age_secs > 0 && job_received_at.elapsed().as_secs() > max_job_age_secs {
+                    stats.shares_stale += 1;
+                    push_xmr_event(
+                        &ctrl,
+                        "STALE",
+                        format!(
+                            "Expired RandomX job {} (age > {}s); share not submitted",
+                            job_id, max_job_age_secs
+                        ),
+                    );
+                    if let Some(ref c) = ctrl {
+                        if let Ok(mut g) = c.state.lock() {
+                            g.shares_stale = stats.shares_stale;
+                        }
+                    }
+                    continue;
+                }
+                push_xmr_event(
+                    &ctrl,
+                    "SHARE",
+                    format!(
+                        "Candidate RandomX share found (job={}, nonce=0x{:08x})",
+                        job_id, nonce
+                    ),
+                );
                 if sess.inject_invalid_share && !injected_bad {
                     injected_bad = true;
                     let bad_msg = build_submit_json(
@@ -694,19 +1156,34 @@ pub fn run_monero_pool_session(
                     stats.shares_submitted += 1;
                     let _ = conn.send_line(&bad_msg);
                 }
-                let sub_msg = build_submit_json(req_id, &session_id, &job_id, nonce, &hash);
+                let sid = req_id;
+                let sub_msg = build_submit_json(sid, &session_id, &job_id, nonce, &hash);
                 req_id += 1;
+                pending_submits.insert(sid, share_diff);
                 stats.shares_submitted += 1;
                 if let Err(e) = conn.send_line(&sub_msg) {
-                    println!("[POOL DISCONNECT] {}", e);
+                    if !quiet {
+                        println!("[POOL DISCONNECT] {}", e);
+                    }
+                    pending_submits.remove(&sid);
                     stats.reconnects += 1;
                     reconnect_needed = true;
+                    push_xmr_event(&ctrl, "WARN", format!("Share submit failed: {}", e));
                     break;
                 }
-                let net_diff = sess.network_diff_hint.max(1.0);
-                // Honest estimated XMR share attribution (never confirmed until wallet RPC observes)
-                let est = ((share_diff as f64) / net_diff) * 0.6;
-                stats.estimated_xmr_reward += est;
+                push_xmr_event(
+                    &ctrl,
+                    "SUBMIT",
+                    format!(
+                        "RandomX share submitted to {} (total={})",
+                        cur_host, stats.shares_submitted
+                    ),
+                );
+                if let Some(ref c) = ctrl {
+                    if let Ok(mut g) = c.state.lock() {
+                        g.shares_submitted = stats.shares_submitted;
+                    }
+                }
             }
             if reconnect_needed {
                 break;
@@ -716,13 +1193,67 @@ pub fn run_monero_pool_session(
                 let ka = build_keepalived_json(req_id, &session_id);
                 req_id += 1;
                 if let Err(e) = conn.send_line(&ka) {
-                    println!("[POOL DISCONNECT] {}", e);
+                    if !quiet {
+                        println!("[POOL DISCONNECT] {}", e);
+                    }
                     stats.reconnects += 1;
                     reconnect_needed = true;
+                    push_xmr_event(&ctrl, "WARN", format!("Keepalived failed: {}", e));
                     break;
                 }
                 stats.keepalives_sent += 1;
                 last_keepalive = Instant::now();
+            }
+
+            if last_ui_sync.elapsed() >= Duration::from_millis(250) {
+                let total_h = hash_counter.load(Ordering::Relaxed);
+                let now_ms = session_start.elapsed().as_millis() as u64;
+                window_samples.push((now_ms, total_h));
+                while window_samples.len() > 2 && now_ms.saturating_sub(window_samples[0].0) > 5000
+                {
+                    window_samples.remove(0);
+                }
+                let rolling_hs = if window_samples.len() >= 2 {
+                    let (t0, h0) = window_samples[0];
+                    let dt_s = (now_ms.saturating_sub(t0) as f64) / 1000.0;
+                    if dt_s >= 0.25 {
+                        (total_h.saturating_sub(h0) as f64) / dt_s
+                    } else {
+                        (total_h.saturating_sub(prior_hashes) as f64)
+                            / session_start.elapsed().as_secs_f64().max(1e-6)
+                    }
+                } else {
+                    0.0
+                };
+                if let Some(ref c) = ctrl {
+                    if let Ok(mut g) = c.state.lock() {
+                        g.hashes_computed = total_h;
+                        g.avg_hashrate_hs = (total_h.saturating_sub(prior_hashes) as f64)
+                            / session_start.elapsed().as_secs_f64().max(1e-6);
+                        g.live_hashrate_hs = rolling_hs;
+                        if rolling_hs > g.peak_hashrate_hs {
+                            g.peak_hashrate_hs = rolling_hs;
+                        }
+                        g.nonce_range = format!(
+                            "0x{:08x}..0x{:08x} ({} threads)",
+                            last_nonce_cursor,
+                            last_nonce_cursor.wrapping_add(cfg.batch_nonces),
+                            plan.active_threads
+                        );
+                    }
+                }
+                if last_mining_log.elapsed() >= Duration::from_secs(6) && rolling_hs > 0.0 {
+                    push_xmr_event(
+                        &ctrl,
+                        "MINING",
+                        format!(
+                            "RandomX local live rate: {:.2} H/s (hashes={})",
+                            rolling_hs, total_h
+                        ),
+                    );
+                    last_mining_log = Instant::now();
+                }
+                last_ui_sync = Instant::now();
             }
 
             if last_telemetry.elapsed() >= Duration::from_secs(1) {
@@ -743,7 +1274,18 @@ pub fn run_monero_pool_session(
                     sess.host,
                 );
                 let snap = sample_host_telemetry();
-                if let Err(err) = evaluate_guardrails(&snap, cfg) {
+                let mut eff_cfg = cfg.clone();
+                if let Some(ref c) = ctrl {
+                    if c.max_cpu_temp_c > 0.0 {
+                        eff_cfg.max_cpu_temp_c = c.max_cpu_temp_c;
+                    }
+                }
+                if let Err(err) = evaluate_guardrails(&snap, &eff_cfg) {
+                    push_xmr_event(
+                        &ctrl,
+                        "WARN",
+                        format!("Thermal guardrail triggered: {}", err),
+                    );
                     stop_workers.store(1, Ordering::Release);
                     for h in worker_handles {
                         let _ = h.join();
@@ -763,11 +1305,23 @@ pub fn run_monero_pool_session(
         stats.total_hashes = hash_counter.load(Ordering::Relaxed);
         let dt = session_start.elapsed().as_secs_f64().max(1e-6);
         stats.avg_hashrate_hs = (stats.total_hashes as f64) / dt;
+        if let Some(ref c) = ctrl {
+            if let Ok(mut g) = c.state.lock() {
+                g.hashes_computed = stats.total_hashes;
+            }
+        }
 
-        if !reconnect_needed {
+        if !reconnect_needed || is_stopped(&ctrl) {
             break;
         }
         thread::sleep(Duration::from_millis(300));
+    }
+
+    if let Some(ref c) = ctrl {
+        if let Ok(mut g) = c.state.lock() {
+            g.connected = false;
+            g.status = "STOPPED".to_string();
+        }
     }
 
     update_live_counters(
@@ -803,6 +1357,106 @@ pub fn run_monero_pool_session(
     }
 
     Ok(stats)
+}
+
+/// Spawns a continuous isolated localhost Monero CryptoNote JSON-RPC 2.0 simulator
+/// used only when `--dry-run` is explicitly passed to `run-all`.
+pub fn spawn_continuous_monero_sim_server(
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(u16, thread::JoinHandle<()>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed binding dry-run Monero simulator: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed reading dry-run Monero port: {}", e))?
+        .port();
+    let _ = listener.set_nonblocking(true);
+
+    let handle = thread::spawn(move || {
+        let seed1 = "74657374206b6579203030300000000000000000000000000000000000000000";
+        let blob_hex = format!("1000{}", "11".repeat(74));
+        // Compact target -> 0x01ff0000 -> ~128 difficulty so local sim solves shares at a realistic cadence
+        let sim_target = "0000ff01";
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            let (mut sock, _) = match listener.accept() {
+                Ok(c) => c,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+            let cloned = match sock.try_clone() {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let mut reader = BufReader::new(cloned);
+            let mut line = String::new();
+            while !stop_flag.load(Ordering::Relaxed) {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line.contains("\"method\":\"login\"") {
+                            let id = extract_json_u64(&line, "id").unwrap_or(1);
+                            let resp = format!(
+                                "{{\"id\":{},\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{{\"id\":\"dry_xmr_1\",\"job\":{{\"blob\":\"{}\",\"job_id\":\"dry_xmr_job_1\",\"target\":\"{}\",\"seed_hash\":\"{}\",\"height\":3814275,\"algo\":\"rx/0\"}},\"status\":\"OK\"}}}}\n",
+                                id, blob_hex, sim_target, seed1
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                        } else if line.contains("\"method\":\"submit\"") {
+                            let sid = extract_json_u64(&line, "id").unwrap_or(2);
+                            let jid = extract_json_str(&line, "job_id").unwrap_or_default();
+                            let nonce_h = extract_json_str(&line, "nonce").unwrap_or_default();
+                            let res_hex = extract_json_str(&line, "result").unwrap_or_default();
+                            let target64 = parse_xmr_target_hex(sim_target)
+                                .map(|(t, _)| t)
+                                .unwrap_or(0x01ff_0000);
+                            let valid_share = jid == "dry_xmr_job_1"
+                                && nonce_h.len() == 8
+                                && ffi::hex_decode(&res_hex)
+                                    .ok()
+                                    .filter(|b| b.len() == 32)
+                                    .map(|b| {
+                                        let top = u64::from_le_bytes([
+                                            b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31],
+                                        ]);
+                                        top < target64 && !res_hex.starts_with("ffffffff")
+                                    })
+                                    .unwrap_or(false);
+                            if !valid_share {
+                                let err_msg = format!(
+                                    "{{\"id\":{},\"jsonrpc\":\"2.0\",\"error\":{{\"code\":-1,\"message\":\"Invalid or low difficulty share\"}},\"result\":null}}\n",
+                                    sid
+                                );
+                                let _ = sock.write_all(err_msg.as_bytes());
+                            } else {
+                                let ok_msg = format!(
+                                    "{{\"id\":{},\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{{\"status\":\"OK\"}}}}\n",
+                                    sid
+                                );
+                                let _ = sock.write_all(ok_msg.as_bytes());
+                            }
+                        } else if line.contains("\"method\":\"keepalived\"") {
+                            let kid = extract_json_u64(&line, "id").unwrap_or(9);
+                            let ka = format!(
+                                "{{\"id\":{},\"jsonrpc\":\"2.0\",\"error\":null,\"result\":{{\"status\":\"KEEPALIVED\"}}}}\n",
+                                kid
+                            );
+                            let _ = sock.write_all(ka.as_bytes());
+                        }
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+
+    Ok((port, handle))
 }
 
 /// Runs an isolated localhost CryptoNote JSON-RPC server testing real RandomX login,

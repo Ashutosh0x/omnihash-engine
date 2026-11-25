@@ -8,6 +8,12 @@ pub mod telemetry;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) fn test_heavy_alloc_guard() -> std::sync::MutexGuard<'static, ()> {
+    static HEAVY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HEAVY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 use crate::{config as app_config, ffi, wallet};
 
 use config::{

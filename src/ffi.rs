@@ -154,7 +154,7 @@ impl Default for OmniHashResult {
     }
 }
 
-pub const OMNIHASH_TELEMETRY_ABI_VERSION: u32 = 1;
+pub const OMNIHASH_TELEMETRY_ABI_VERSION: u32 = 2;
 pub const OMNIHASH_MAX_LOGICAL_CORES: usize = 64;
 
 #[repr(C)]
@@ -174,6 +174,10 @@ pub struct OmniHashDetailedTelemetry {
     pub gpu_throttle_supported: bool,
     pub gpu_throttle_label: [c_char; 48],
     pub os_telemetry_backend: [c_char; 32],
+    pub process_rss_bytes: u64,
+    pub process_private_bytes: u64,
+    pub cpu_sensor_status: [c_char; 64],
+    pub gpu_sensor_status: [c_char; 64],
 }
 
 impl Default for OmniHashDetailedTelemetry {
@@ -262,9 +266,15 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: u32,
     ) -> *mut c_void;
+    pub fn omnihash_tls_poll_readable(handle: *mut c_void, timeout_ms: u32) -> i32;
     pub fn omnihash_tls_send(handle: *mut c_void, data: *const u8, len: u32) -> i32;
     pub fn omnihash_tls_recv(handle: *mut c_void, out_buf: *mut u8, cap: u32) -> i32;
     pub fn omnihash_tls_close(handle: *mut c_void);
+
+    pub fn omnihash_register_ctrl_handler() -> bool;
+    pub fn omnihash_ctrl_c_requested() -> bool;
+    pub fn omnihash_clear_ctrl_c_requested();
+    pub fn omnihash_is_pid_alive(pid: u32) -> bool;
 }
 
 pub fn cstr_to_string(buf: &[c_char]) -> String {
@@ -360,6 +370,27 @@ pub fn difficulty_to_target_be(difficulty: f64) -> [u32; 8] {
         return nbits_to_target_be(0x1d00_ffff);
     }
     let diff1_top = (0x0000_0000_ffff_0000u64) as f64;
+    let scaled = (diff1_top / difficulty).clamp(1.0, (u64::MAX - 1) as f64);
+    let top_u64 = scaled as u64;
+    [
+        (top_u64 >> 32) as u32,
+        (top_u64 & 0xffff_ffff) as u32,
+        0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+        0xffff_ffff,
+    ]
+}
+
+/// Converts Scrypt Stratum share difficulty (`diff = 1.0 => 0x0000ffff_00000000...`)
+/// into a 256-bit big-endian target word array compatible with `omnihash_execute_*_scrypt_batch`.
+pub fn scrypt_difficulty_to_target_be(difficulty: f64) -> [u32; 8] {
+    if difficulty <= 0.0 || !difficulty.is_finite() {
+        return nbits_to_target_be(0x1e0f_fff0);
+    }
+    let diff1_top = (0x0000_ffff_0000_0000u64) as f64;
     let scaled = (diff1_top / difficulty).clamp(1.0, (u64::MAX - 1) as f64);
     let top_u64 = scaled as u64;
     [

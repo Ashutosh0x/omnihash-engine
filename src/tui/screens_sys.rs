@@ -460,96 +460,64 @@ pub fn render_hardware(f: &mut Frame, area: Rect, snap: &EngineSnapshot) {
 pub fn render_mining_engine(f: &mut Frame, area: Rect, snap: &EngineSnapshot) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(8)])
+        .constraints([
+            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Min(6),
+        ])
         .split(area);
 
-    let btc_share = snap
-        .networks
-        .get(&CoinId::Btc)
-        .and_then(|n| n.network_hashrate_hs)
-        .map(|nh| format!("{:.3e}", (snap.btc_measured_mhs * 1e6) / nh))
-        .unwrap_or_else(|| "UNAVAILABLE".to_string());
-    let xmr_share = snap
-        .networks
-        .get(&CoinId::Xmr)
-        .and_then(|n| n.network_hashrate_hs)
-        .map(|nh| format!("{:.3e}", snap.xmr_measured_hs / nh))
-        .unwrap_or_else(|| "UNAVAILABLE".to_string());
-    let ltc_share = snap
-        .networks
-        .get(&CoinId::Ltc)
-        .and_then(|n| n.network_hashrate_hs)
-        .map(|nh| format!("{:.3e}", (snap.ltc_measured_khs * 1e3) / nh))
-        .unwrap_or_else(|| "UNAVAILABLE".to_string());
-
-    let backend_rows = vec![
-        Row::new(vec![
-            Cell::from("BTC SHA-256d"),
-            Cell::from("OpenCL W16 + SHA-NI x2 + AVX2 + CUDA(opt)"),
-            Cell::from(format!("{:.2} MH/s", snap.btc_measured_mhs)),
-            Cell::from(format!("{:.2} W GPU", snap.gpu_watts)),
-            Cell::from(format!(
-                "{:.2e} H/J",
-                (snap.btc_measured_mhs * 1e6) / snap.gpu_watts.max(1.0)
-            )),
-            Cell::from(btc_share),
-        ]),
-        Row::new(vec![
-            Cell::from("XMR RandomX v1"),
-            Cell::from("tevador/RandomX C++20 JIT/Fast/Light (6P)"),
-            Cell::from(format!("{:.2} H/s", snap.xmr_measured_hs)),
-            Cell::from(format!("{:.2} W Est", snap.cpu_watts)),
-            Cell::from(format!(
-                "{:.2} H/W",
-                snap.xmr_measured_hs / snap.cpu_watts.max(1.0)
-            )),
-            Cell::from(xmr_share),
-        ]),
-        Row::new(vec![
-            Cell::from("LTC Scrypt-1024-1-1"),
-            Cell::from("CPU RFC 7914 + OpenCL GPU"),
-            Cell::from(format!("{:.2} kH/s", snap.ltc_measured_khs)),
-            Cell::from(format!("{:.2} W", snap.gpu_watts)),
-            Cell::from("543 H/J GPU"),
-            Cell::from(ltc_share),
-        ]),
-        Row::new(vec![
-            Cell::from("RFC 7693 Blake2b"),
-            Cell::from("CPU Scalar + OpenCL GPU"),
-            Cell::from(format!("{:.2} MH/s", snap.blake2b_measured_mhs)),
-            Cell::from("Ref Vector"),
-            Cell::from("Verified"),
-            Cell::from("N/A"),
-        ]),
-        Row::new(vec![
-            Cell::from("ETC Etchash / ERG"),
-            Cell::from("Blocked (ETC >4GB DAG) / Unimpl (ERG)"),
-            Cell::from("DISABLED"),
-            Cell::from("—"),
-            Cell::from("Guard Active"),
-            Cell::from("N/A"),
-        ]),
-    ];
+    let m = &snap.mining;
+    let now = crate::mining_engine::unix_now();
+    let backend_rows: Vec<Row> = m
+        .workers
+        .iter()
+        .map(|w| {
+            let rate_str = if w.hashes_computed > 0 || w.local_live_hashrate_hs > 0.0 {
+                crate::mining_dashboard::fmt_hs_auto(w.local_live_hashrate_hs)
+            } else {
+                "—".to_string()
+            };
+            let shares_str = format!(
+                "{}/{}/{}/{}",
+                w.shares_submitted, w.shares_accepted, w.shares_rejected, w.shares_stale
+            );
+            let job_str = if w.current_job_id != "N/A" {
+                let age = now.saturating_sub(w.job_received_unix);
+                format!("{} ({}s)", w.current_job_id, age)
+            } else {
+                w.status_reason.chars().take(34).collect()
+            };
+            Row::new(vec![
+                Cell::from(format!("{} {}", w.coin.ticker(), w.algorithm_name)),
+                Cell::from(w.status.short_label()),
+                Cell::from(rate_str),
+                Cell::from(w.hashes_computed.to_string()),
+                Cell::from(shares_str),
+                Cell::from(job_str),
+            ])
+        })
+        .collect();
 
     let table = Table::new(
         backend_rows,
         [
-            Constraint::Length(17),
-            Constraint::Min(28),
+            Constraint::Length(22),
+            Constraint::Length(15),
             Constraint::Length(13),
-            Constraint::Length(12),
+            Constraint::Length(14),
             Constraint::Length(13),
-            Constraint::Length(13),
+            Constraint::Min(22),
         ],
     )
     .header(
         Row::new([
-            "Algorithm",
-            "Active Backends",
-            "Local Rate",
-            "Power",
-            "Efficiency",
-            "Net Share",
+            "Coin / Algo",
+            "Status",
+            "Live Rate",
+            "Hashes",
+            "Sub/Acc/Rej/Stl",
+            "Current Job (Age) / Provenance",
         ])
         .style(
             Style::default()
@@ -558,38 +526,65 @@ pub fn render_mining_engine(f: &mut Frame, area: Rect, snap: &EngineSnapshot) {
         ),
     )
     .block(card_block(
-        "Mining Engines & Network Share Comparison",
+        &format!(
+            "Live Mining Work Proof — Session {} ({}) | Calibration Baseline: BTC {:.1} MH/s | XMR {:.1} H/s",
+            m.session_id,
+            m.session_status,
+            snap.btc_measured_mhs,
+            snap.xmr_measured_hs
+        ),
         true,
     ));
     f.render_widget(table, rows[0]);
 
     let ctrl = vec![
         Line::from(vec![
-            Span::styled("Interactive Engine Controls: ", Style::default().fg(ACCENT_TEAL).add_modifier(Modifier::BOLD)),
-            Span::raw("[b] Run 3s BTC GPU Bench  |  [x] Run 3s XMR RandomX Bench  |  [v] Run Consensus Verify  |  [t] Authorized Stress"),
+            Span::styled("Live Controls: ", Style::default().fg(ACCENT_TEAL).add_modifier(Modifier::BOLD)),
+            Span::raw("[L] Authorize Live Pool  |  [D] Start Dry-Run Sim  |  [S] Graceful Stop  |  [F1] Explain Mining  |  [F5] Events  |  [F6] History"),
         ]),
-        Line::from(""),
+        Line::from(vec![
+            Span::styled("4-Metric Proof: ", Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
+            Span::raw(format!(
+                "1) Local Live: CPU {} GPU {}  |  2) Calibration: BTC {:.2} MH/s XMR {:.2} H/s Blake2b {:.1} MH/s  |  3) Shares != Block",
+                crate::mining_dashboard::fmt_hs_auto(m.live_cpu_hashrate_hs),
+                crate::mining_dashboard::fmt_hs_auto(m.live_gpu_hashrate_hs),
+                snap.btc_measured_mhs,
+                snap.xmr_measured_hs,
+                snap.blake2b_measured_mhs
+            )),
+        ]),
         Line::from(format!(
-            "Active Task       : {}",
-            snap.active_task.as_deref().unwrap_or("IDLE — all workers quiescent")
-        )),
-        Line::from(format!(
-            "RandomX Hardware  : AES-NI={} | JIT={} | HugePages={} | Note: {}",
-            snap.has_aes_ni, snap.has_rx_jit, snap.rx_huge_pages, snap.rx_huge_page_note
-        )),
-        Line::from(format!(
-            "Thermal Guardrails: Max GPU {:.1} C | Max CPU {:.1} C | OpenCL Ready={} | CUDA Built={}",
+            "Task / Guardrails: {} | GPU {:.1}/{:.1} C | Max CPU {:.1} C | RandomX AES-NI={} JIT={} HugePages={} ({})",
+            snap.active_task.as_deref().unwrap_or("IDLE / CONTINUOUS"),
+            snap.gpu_temp_c,
             snap.settings.max_gpu_temp_c,
             snap.settings.max_cpu_temp_c,
-            snap.has_opencl_gpu,
-            snap.has_cuda_compiled
+            snap.has_aes_ni,
+            snap.has_rx_jit,
+            snap.rx_huge_pages,
+            snap.rx_huge_page_note
         )),
+        Line::from("Policy Note      : Estimated unconfirmed pool shares NEVER mix with confirmed wallet RPC balances."),
     ];
     f.render_widget(
         Paragraph::new(ctrl)
             .wrap(Wrap { trim: true })
-            .block(card_block("Backend Runtime & Governance", false)),
+            .block(card_block("Mining Proof Boundaries & Controls", false)),
         rows[1],
+    );
+
+    let ev_lines: Vec<Line> = m
+        .events
+        .iter()
+        .rev()
+        .take(8)
+        .map(|e| Line::from(format!("[{}] [{}] {}", e.time_hms, e.tag, e.message)))
+        .collect();
+    f.render_widget(
+        Paragraph::new(ev_lines)
+            .wrap(Wrap { trim: true })
+            .block(card_block("Live Mining Events ([F5] full stream)", false)),
+        rows[2],
     );
 }
 

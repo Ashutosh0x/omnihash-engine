@@ -93,7 +93,7 @@ struct OpenCLState {
     cl_mem d_last   = nullptr;
     cl_mem d_scrypt_v = nullptr;
     uint32_t scrypt_v_items = 0;
-    double avg_sha256d_us = 0.0;
+    double avg_sha256d_ns_per_nonce = 0.0;
 
     char device_name[64]{};
     cl_uint compute_units = 0;
@@ -820,7 +820,7 @@ void omnihash_shutdown_opencl() {
     g_cl.kern_sha256d = nullptr;
     g_cl.kern_blake2b = nullptr;
     g_cl.kern_scrypt = nullptr;
-    g_cl.avg_sha256d_us = 0.0;
+    g_cl.avg_sha256d_ns_per_nonce = 0.0;
     if (g_cl.prog && g_cl.pRelProg) g_cl.pRelProg(g_cl.prog);
     if (g_cl.queue && g_cl.pRelQueue) g_cl.pRelQueue(g_cl.queue);
     if (g_cl.ctx && g_cl.pRelCtx) g_cl.pRelCtx(g_cl.ctx);
@@ -945,12 +945,14 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
         err |= g_cl.pSetArg(g_cl.kern_sha256d, 6, sizeof(cl_mem), &g_cl.d_last);
         err |= g_cl.pEnqueueND(g_cl.queue, g_cl.kern_sha256d, 1, nullptr, &global_sz, &local_sz, 0, nullptr, nullptr);
 
-        // Adaptive sleep before blocking clFinish prevents NVIDIA driver 100% CPU core spin-wait
-        if (gpu_yield && g_cl.pFlush && g_cl.avg_sha256d_us > 6000.0) {
+        // Adaptive sleep scaled to current batch size prevents NVIDIA driver CPU spin-wait without oversleeping smaller batches
+        const double est_batch_us =
+            (g_cl.avg_sha256d_ns_per_nonce * static_cast<double>(work->max_nonces)) / 1000.0;
+        if (gpu_yield && g_cl.pFlush && est_batch_us > 4000.0) {
             err |= g_cl.pFlush(g_cl.queue);
-            double sleep_us = g_cl.avg_sha256d_us * 0.65;
-            if (sleep_us > 42000.0) sleep_us = 42000.0;
-            if (sleep_us >= 2000.0) {
+            double sleep_us = est_batch_us * 0.60;
+            if (sleep_us > 35000.0) sleep_us = 35000.0;
+            if (sleep_us >= 1500.0) {
                 std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(sleep_us)));
             }
         }
@@ -965,12 +967,12 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
 
     auto t_end = std::chrono::steady_clock::now();
     if (work->algorithm == OMNI_ALGO_SHA256D && work->max_nonces >= 1000000u) {
-        double meas_us = static_cast<double>(
-            std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_start).count()
-        );
-        g_cl.avg_sha256d_us = (g_cl.avg_sha256d_us <= 0.0)
-            ? meas_us
-            : (0.8 * g_cl.avg_sha256d_us + 0.2 * meas_us);
+        double meas_ns_per_nonce = static_cast<double>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count()
+        ) / static_cast<double>(work->max_nonces);
+        g_cl.avg_sha256d_ns_per_nonce = (g_cl.avg_sha256d_ns_per_nonce <= 0.0)
+            ? meas_ns_per_nonce
+            : (0.8 * g_cl.avg_sha256d_ns_per_nonce + 0.2 * meas_ns_per_nonce);
     }
 
     cl_uint h_res[2] = { 0u, 0u };

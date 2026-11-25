@@ -400,6 +400,27 @@ extern "C" int32_t omnihash_tls_send(void* handle, const uint8_t* data, uint32_t
 #endif
 }
 
+extern "C" int32_t omnihash_tls_poll_readable(void* handle, uint32_t timeout_ms) {
+#ifdef _WIN32
+    if (!handle) return -1;
+    auto* sess = static_cast<TlsSession*>(handle);
+    if (!sess->dec_out_buf.empty() || !sess->enc_in_buf.empty()) {
+        return 1;
+    }
+    WSAPOLLFD pfd{};
+    pfd.fd = sess->sock;
+    pfd.events = POLLRDNORM;
+    int r = WSAPoll(&pfd, 1, static_cast<INT>(timeout_ms));
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+    return ((pfd.revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) ? 1 : 0;
+#else
+    (void)handle;
+    (void)timeout_ms;
+    return -1;
+#endif
+}
+
 extern "C" int32_t omnihash_tls_recv(void* handle, uint8_t* out_buf, uint32_t cap) {
 #ifdef _WIN32
     if (!handle || !out_buf || cap == 0) return -1;

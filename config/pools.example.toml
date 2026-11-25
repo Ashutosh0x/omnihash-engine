@@ -1,0 +1,27 @@
+# OmniHash-Engine v0.5.3 Multi-Algorithm Pool Configuration Template
+# Copy to `config/pools.toml` (or pass `--pool-config <PATH>`) and set the Stratum / CryptoNote
+# pool endpoints you wish to mine on. Pairs automatically with `config/wallets.toml`.
+# SECURITY: No developer fee (0.00%). Secret keys and seed phrases are blocked cleanly.
+
+[btc]
+pool = "REPLACE_WITH_BTC_POOL_HOST:3333"
+# backup_pool = "REPLACE_WITH_BACKUP_BTC_POOL:3333"
+pass = "x"
+tls = false
+fee_pct = 1.0
+# threads = 1
+
+[xmr]
+pool = "REPLACE_WITH_XMR_POOL_HOST:3333"
+# backup_pool = "REPLACE_WITH_BACKUP_XMR_POOL:443"
+pass = "x"
+tls = false
+fee_pct = 1.0
+# threads = 6
+
+[ltc]
+pool = "REPLACE_WITH_LTC_POOL_HOST:3333"
+pass = "x"
+tls = false
+fee_pct = 1.0
+# threads = 2

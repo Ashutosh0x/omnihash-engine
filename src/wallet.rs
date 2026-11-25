@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_WALLET_CONFIG_PATH: &str = "omnihash_wallets.toml";
+pub const UNIFIED_WALLET_CONFIG_PATH: &str = "config/wallets.toml";
 pub const DEFAULT_PAYOUT_HISTORY_PATH: &str = "omnihash_payouts.toml";
 
 /// Explicit allowlist of read-only JSON-RPC methods permitted by the non-custodial wallet module.
@@ -1163,7 +1164,7 @@ impl WalletStore {
             }
             if line.starts_with('[') && line.ends_with(']') {
                 flush(&mut current, &mut store.profiles)?;
-                let section = &line[1..line.len() - 1];
+                let section = line[1..line.len() - 1].trim();
                 let parts: Vec<&str> = section.split('.').collect();
                 if parts.len() == 3 && parts[0] == "wallet" {
                     let net = NetworkKind::parse(parts[1])?;
@@ -1184,6 +1185,25 @@ impl WalletStore {
                         rpc_cookie_path: None,
                         watch_only: true,
                     });
+                } else if parts.len() == 1 {
+                    if let Ok(net) = NetworkKind::parse(parts[0]) {
+                        current = Some(WalletProfile {
+                            network: net,
+                            env: NetworkEnv::Mainnet,
+                            address: String::new(),
+                            address_type: String::new(),
+                            pool_host: None,
+                            pool_tls: false,
+                            worker_name: String::from("worker1"),
+                            auth_format: String::from("address.worker"),
+                            payout_threshold: 0.0,
+                            rpc_url: None,
+                            rpc_user: None,
+                            rpc_pass_env: None,
+                            rpc_cookie_path: None,
+                            watch_only: true,
+                        });
+                    }
                 }
                 continue;
             }
@@ -1194,6 +1214,9 @@ impl WalletStore {
                 let key = k.trim();
                 let val = v_raw.trim().trim_matches('"').trim_matches('\'');
                 match key {
+                    "env" | "network_env" => {
+                        prof.env = NetworkEnv::parse(val)?;
+                    }
                     "address" => {
                         if detect_secret_material(val).is_some() {
                             return Err(
@@ -1204,17 +1227,17 @@ impl WalletStore {
                         prof.address = val.to_string();
                     }
                     "address_type" => prof.address_type = val.to_string(),
-                    "pool_host" => {
+                    "pool_host" | "pool" => {
                         if !val.is_empty() {
                             prof.pool_host = Some(val.to_string());
                         }
                     }
-                    "pool_tls" => {
+                    "pool_tls" | "tls" => {
                         prof.pool_tls = matches!(val.to_ascii_lowercase().as_str(), "true" | "1");
                     }
-                    "worker_name" => prof.worker_name = val.to_string(),
+                    "worker_name" | "worker" => prof.worker_name = val.to_string(),
                     "auth_format" => prof.auth_format = val.to_string(),
-                    "payout_threshold" => {
+                    "payout_threshold" | "min_payout" => {
                         prof.payout_threshold = val.parse().unwrap_or(0.0);
                     }
                     "rpc_url" => {
@@ -1240,7 +1263,8 @@ impl WalletStore {
                     "watch_only" => {
                         prof.watch_only = matches!(val.to_ascii_lowercase().as_str(), "true" | "1");
                     }
-                    "private_key" | "seed" | "mnemonic" | "spend_key" | "rpc_pass" => {
+                    "private_key" | "seed" | "mnemonic" | "spend_key" | "private_spend_key"
+                    | "rpc_pass" | "wif" | "xprv" => {
                         return Err(format!(
                             "SECURITY BLOCK: Forbidden credential/secret field '{}' found in '{}'",
                             key, path
@@ -1581,6 +1605,154 @@ pub struct OnChainTxLookup {
     pub block_height: Option<u64>,
     pub source_name: String,
     pub raw_summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadonlyAddressBalance {
+    pub confirmed_coins: f64,
+    pub unconfirmed_coins: f64,
+    pub tx_count: usize,
+    pub recent_txs: Vec<String>,
+    pub source_name: String,
+}
+
+/// Read-only on-chain balance & TX verification for watch-only BTC/LTC payout addresses via TLS APIs.
+pub fn lookup_address_balance_readonly_online(
+    net: NetworkKind,
+    env: NetworkEnv,
+    address: &str,
+) -> Result<ReadonlyAddressBalance, String> {
+    if detect_secret_material(address).is_some() {
+        return Err(
+            "SECURITY BLOCK: Prohibited secret material rejected in address lookup".to_string(),
+        );
+    }
+    let v = validate_address(address, net, env, None);
+    if !v.valid {
+        return Err(v
+            .error
+            .unwrap_or_else(|| "Invalid public address".to_string()));
+    }
+    let clean = address.trim();
+    match (net, env) {
+        (NetworkKind::Bitcoin, NetworkEnv::Mainnet) => {
+            if let Ok(raw) = ffi::https_get_string(
+                "blockchain.info",
+                443,
+                &format!("/rawaddr/{}?limit=5", clean),
+            ) {
+                if let Ok(jv) = crate::adapters::json::parse_json(&raw) {
+                    if let Some(final_sat) = jv.get("final_balance").and_then(|x| x.as_u64()) {
+                        let total_rx = jv
+                            .get("total_received")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(final_sat);
+                        let n_tx = jv.get("n_tx").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                        let tip = ffi::https_get_string("blockchain.info", 443, "/q/getblockcount")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        let mut txs = Vec::new();
+                        if let Some(crate::adapters::json::JsonValue::Array(items)) = jv.get("txs")
+                        {
+                            for item in items.iter().take(5) {
+                                if let Some(hash) = item.get("hash").and_then(|x| x.as_str()) {
+                                    let bh = item.get("block_height").and_then(|x| x.as_u64());
+                                    let confs = match (bh, tip) {
+                                        (Some(b), Some(t)) if t >= b => (t - b + 1) as u32,
+                                        (Some(_), None) => 1,
+                                        _ => 0,
+                                    };
+                                    let short = &hash[..10.min(hash.len())];
+                                    txs.push(format!("{}.. ({} confs)", short, confs));
+                                }
+                            }
+                        }
+                        let _ = total_rx;
+                        return Ok(ReadonlyAddressBalance {
+                            confirmed_coins: (final_sat as f64) / 1e8,
+                            unconfirmed_coins: 0.0,
+                            tx_count: n_tx,
+                            recent_txs: txs,
+                            source_name: "blockchain.info/rawaddr".to_string(),
+                        });
+                    }
+                }
+            }
+            let body =
+                ffi::https_get_string("blockstream.info", 443, &format!("/api/address/{}", clean))?;
+            let jv = crate::adapters::json::parse_json(&body)?;
+            let cs = jv.get("chain_stats");
+            let ms = jv.get("mempool_stats");
+            let c_in = cs
+                .and_then(|x| x.get("funded_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let c_out = cs
+                .and_then(|x| x.get("spent_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let m_in = ms
+                .and_then(|x| x.get("funded_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let m_out = ms
+                .and_then(|x| x.get("spent_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let tx_count = cs
+                .and_then(|x| x.get("tx_count"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize;
+            Ok(ReadonlyAddressBalance {
+                confirmed_coins: (c_in.saturating_sub(c_out) as f64) / 1e8,
+                unconfirmed_coins: (m_in.saturating_sub(m_out) as f64) / 1e8,
+                tx_count,
+                recent_txs: Vec::new(),
+                source_name: "blockstream.info/api".to_string(),
+            })
+        }
+        (NetworkKind::Litecoin, NetworkEnv::Mainnet) => {
+            let body = ffi::https_get_string(
+                "litecoinspace.org",
+                443,
+                &format!("/api/address/{}", clean),
+            )?;
+            let jv = crate::adapters::json::parse_json(&body)?;
+            let cs = jv.get("chain_stats");
+            let ms = jv.get("mempool_stats");
+            let c_in = cs
+                .and_then(|x| x.get("funded_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let c_out = cs
+                .and_then(|x| x.get("spent_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let m_in = ms
+                .and_then(|x| x.get("funded_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let m_out = ms
+                .and_then(|x| x.get("spent_txo_sum"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let tx_count = cs
+                .and_then(|x| x.get("tx_count"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as usize;
+            Ok(ReadonlyAddressBalance {
+                confirmed_coins: (c_in.saturating_sub(c_out) as f64) / 1e8,
+                unconfirmed_coins: (m_in.saturating_sub(m_out) as f64) / 1e8,
+                tx_count,
+                recent_txs: Vec::new(),
+                source_name: "litecoinspace.org/api".to_string(),
+            })
+        }
+        _ => Err(format!(
+            "Read-only online explorer balance lookup supported on BTC/LTC mainnet (got {:?}/{:?})",
+            net, env
+        )),
+    }
 }
 
 /// Looks up a real on-chain Bitcoin transaction via public OS-verified HTTPS explorers.

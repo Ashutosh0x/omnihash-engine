@@ -52,6 +52,10 @@ pub struct WalletProfileView {
     pub rpc_url: String,
     pub rpc_status: String,
     pub sync_height: Option<u64>,
+    pub verified_balance: Option<String>,
+    pub unconfirmed_balance: Option<String>,
+    pub verified_tx_count: usize,
+    pub verified_txs: Vec<String>,
 }
 
 impl Default for WalletRpcOverview {
@@ -110,6 +114,24 @@ pub fn probe_localhost_ports() -> Vec<LocalPortStatus> {
 }
 
 pub fn collect_wallet_rpc_overview(probe_pools: bool) -> WalletRpcOverview {
+    collect_wallet_rpc_overview_with_config(probe_pools, None)
+}
+
+pub fn resolve_wallet_config_path(explicit: Option<&std::path::Path>) -> String {
+    if let Some(p) = explicit {
+        return p.to_string_lossy().to_string();
+    }
+    if std::path::Path::new(wallet::UNIFIED_WALLET_CONFIG_PATH).exists() {
+        wallet::UNIFIED_WALLET_CONFIG_PATH.to_string()
+    } else {
+        wallet::DEFAULT_WALLET_CONFIG_PATH.to_string()
+    }
+}
+
+pub fn collect_wallet_rpc_overview_with_config(
+    probe_pools: bool,
+    wallet_config_path: Option<&std::path::Path>,
+) -> WalletRpcOverview {
     let mut out = WalletRpcOverview {
         updated_unix: unix_now(),
         local_ports: probe_localhost_ports(),
@@ -124,11 +146,24 @@ pub fn collect_wallet_rpc_overview(probe_pools: bool) -> WalletRpcOverview {
         Freshness::Offline
     };
 
-    // 1. Multi-chain profile ledger (`omnihash_wallets.toml`)
-    if let Ok(store) = wallet::WalletStore::load(wallet::DEFAULT_WALLET_CONFIG_PATH) {
+    // 1. Multi-chain profile ledger (`--wallet-config` / `config/wallets.toml` / `omnihash_wallets.toml`)
+    let wallet_path = resolve_wallet_config_path(wallet_config_path);
+    let loaded_store = wallet::WalletStore::load(&wallet_path).ok();
+    if let Some(ref store) = loaded_store {
         for p in &store.profiles {
             let mut rpc_status = "UNCONFIGURED".to_string();
             let mut sync_height = None;
+            let mut verified_balance: Option<String> = None;
+            let mut unconfirmed_balance: Option<String> = None;
+            let mut verified_tx_count: usize = 0;
+            let mut verified_txs: Vec<String> = Vec::new();
+            let ticker = match p.network {
+                wallet::NetworkKind::Litecoin => "LTC",
+                wallet::NetworkKind::Monero => "XMR",
+                wallet::NetworkKind::Ergo => "ERG",
+                wallet::NetworkKind::EthereumClassic => "ETC",
+                wallet::NetworkKind::Bitcoin => "BTC",
+            };
             if let Some(ref url) = p.rpc_url {
                 let (u, pass) = wallet::resolve_rpc_credentials(p);
                 let method = if p.network == wallet::NetworkKind::Monero {
@@ -157,6 +192,69 @@ pub fn collect_wallet_rpc_overview(probe_pools: bool) -> WalletRpcOverview {
                                 .or_else(|| res.get("height"))
                                 .and_then(|v| v.as_u64());
                         }
+                        if matches!(
+                            p.network,
+                            wallet::NetworkKind::Bitcoin | wallet::NetworkKind::Litecoin
+                        ) {
+                            if let Ok(wb) = wallet::call_readonly_json_rpc(
+                                url,
+                                u.as_deref(),
+                                pass.as_deref(),
+                                "getwalletinfo",
+                                "[]",
+                            ) {
+                                if let Ok(jv) = super::json::parse_json(&wb) {
+                                    let r = jv.get("result").unwrap_or(&jv);
+                                    if let Some(bal) = r.get("balance").and_then(|v| v.as_f64()) {
+                                        verified_balance = Some(format!("{:.8} {}", bal, ticker));
+                                    }
+                                    if let Some(ub) =
+                                        r.get("unconfirmed_balance").and_then(|v| v.as_f64())
+                                    {
+                                        unconfirmed_balance = Some(format!("{:.8} {}", ub, ticker));
+                                    }
+                                    if let Some(tc) = r.get("txcount").and_then(|v| v.as_u64()) {
+                                        verified_tx_count = tc as usize;
+                                    }
+                                }
+                            }
+                            if let Ok(txb) = wallet::call_readonly_json_rpc(
+                                url,
+                                u.as_deref(),
+                                pass.as_deref(),
+                                "listtransactions",
+                                "[\"*\",8]",
+                            ) {
+                                if let Ok(jv) = super::json::parse_json(&txb) {
+                                    if let Some(super::json::JsonValue::Array(items)) =
+                                        jv.get("result")
+                                    {
+                                        for item in items.iter().rev().take(6) {
+                                            let txid = item
+                                                .get("txid")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("unknown");
+                                            let amt = item
+                                                .get("amount")
+                                                .and_then(|v| v.as_f64())
+                                                .unwrap_or(0.0);
+                                            let confs = item
+                                                .get("confirmations")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(0);
+                                            let short = &txid[..10.min(txid.len())];
+                                            verified_txs.push(format!(
+                                                "{}.. ({:.8} {}, {} confs)",
+                                                short, amt, ticker, confs
+                                            ));
+                                        }
+                                        if verified_tx_count == 0 {
+                                            verified_tx_count = items.len();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(e) if e.contains("401") => {
                         rpc_status = "AUTH_401_FAILED".to_string();
@@ -164,6 +262,25 @@ pub fn collect_wallet_rpc_overview(probe_pools: bool) -> WalletRpcOverview {
                     Err(_) => {
                         rpc_status = "OFFLINE".to_string();
                     }
+                }
+            }
+            if verified_balance.is_none()
+                && probe_pools
+                && matches!(
+                    p.network,
+                    wallet::NetworkKind::Bitcoin | wallet::NetworkKind::Litecoin
+                )
+            {
+                if let Ok(ob) =
+                    wallet::lookup_address_balance_readonly_online(p.network, p.env, &p.address)
+                {
+                    verified_balance = Some(format!(
+                        "{:.8} {} ({})",
+                        ob.confirmed_coins, ticker, ob.source_name
+                    ));
+                    unconfirmed_balance = Some(format!("{:.8} {}", ob.unconfirmed_coins, ticker));
+                    verified_tx_count = ob.tx_count;
+                    verified_txs = ob.recent_txs;
                 }
             }
             out.btc_profiles.push(WalletProfileView {
@@ -175,14 +292,41 @@ pub fn collect_wallet_rpc_overview(probe_pools: bool) -> WalletRpcOverview {
                 rpc_url: p.rpc_url.as_deref().unwrap_or("<none>").to_string(),
                 rpc_status,
                 sync_height,
+                verified_balance,
+                unconfirmed_balance,
+                verified_tx_count,
+                verified_txs,
             });
         }
     }
 
-    // 2. Monero watch-only wallet (`omnihash_xmr_wallet.toml`) & accounting
-    if let Ok(xmr_cfg) =
-        monero_wallet::MoneroWalletConfig::load(monero_wallet::DEFAULT_MONERO_WALLET_CONFIG)
-    {
+    // 2. Monero watch-only wallet (`omnihash_xmr_wallet.toml` or unified `--wallet-config` `[xmr]`)
+    let xmr_from_file =
+        monero_wallet::MoneroWalletConfig::load(monero_wallet::DEFAULT_MONERO_WALLET_CONFIG).ok();
+    let xmr_from_unified = if xmr_from_file.is_none() {
+        loaded_store.as_ref().and_then(|st| {
+            st.profiles
+                .iter()
+                .find(|p| p.network == wallet::NetworkKind::Monero)
+                .map(|p| monero_wallet::MoneroWalletConfig {
+                    network: p.env,
+                    public_address: p.address.clone(),
+                    address_type: p.address_type.clone(),
+                    pool_host: p.pool_host.clone(),
+                    pool_tls: p.pool_tls,
+                    worker_name: p.worker_name.clone(),
+                    wallet_rpc_url: p.rpc_url.clone(),
+                    rpc_user: p.rpc_user.clone(),
+                    rpc_pass_env: p.rpc_pass_env.clone(),
+                    watch_only: true,
+                    ..Default::default()
+                })
+        })
+    } else {
+        None
+    };
+
+    if let Some(xmr_cfg) = xmr_from_file.or(xmr_from_unified) {
         out.xmr_wallet_configured = true;
         out.xmr_public_address_redacted = config::redact_credential(&xmr_cfg.public_address);
         out.xmr_network = format!("{} ({})", xmr_cfg.network.code(), xmr_cfg.address_type);

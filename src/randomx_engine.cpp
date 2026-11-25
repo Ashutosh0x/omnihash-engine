@@ -42,7 +42,25 @@ struct OmniRxVm {
 namespace {
 
 constexpr uint64_t RX_LIGHT_CACHE_BYTES = 256ULL * 1024ULL * 1024ULL;
-constexpr uint64_t RX_FAST_DATASET_MARGIN_BYTES = 256ULL * 1024ULL * 1024ULL;
+constexpr uint64_t RX_FAST_DATASET_MARGIN_BYTES = 1536ULL * 1024ULL * 1024ULL;
+constexpr double   RX_MAX_POST_ALLOC_RAM_PCT = 86.0;
+
+inline bool fast_dataset_fits_memory_budget(
+    uint64_t total_phys,
+    uint64_t avail_phys,
+    uint64_t avail_commit,
+    uint64_t dataset_bytes,
+    bool cache_already_allocated,
+    uint64_t light_cache_bytes
+) noexcept {
+    if (avail_phys == 0 || total_phys == 0 || dataset_bytes == 0) return false;
+    const uint64_t extra_bytes = dataset_bytes + (cache_already_allocated ? 0ULL : light_cache_bytes);
+    if (avail_phys < extra_bytes + RX_FAST_DATASET_MARGIN_BYTES) return false;
+    if (avail_commit > 0 && avail_commit < extra_bytes + (1024ULL * 1024ULL * 1024ULL)) return false;
+    const uint64_t cur_used = total_phys > avail_phys ? (total_phys - avail_phys) : 0ULL;
+    const double post_pct = (static_cast<double>(cur_used + extra_bytes) * 100.0) / static_cast<double>(total_phys);
+    return post_pct <= RX_MAX_POST_ALLOC_RAM_PCT;
+}
 
 void copy_str(char* dst, size_t cap, const char* src) {
     if (!dst || cap == 0) return;
@@ -306,6 +324,23 @@ extern "C" bool omni_rx_probe_hardware(OmniRxHardwareCaps* out_caps, uint32_t ab
     } else {
         caps.numa_nodes = 1;
     }
+#elif defined(__linux__)
+    {
+        FILE* f = std::fopen("/proc/meminfo", "r");
+        if (f) {
+            char key[64]{};
+            uint64_t kb = 0;
+            while (std::fscanf(f, "%63s %llu", key, reinterpret_cast<unsigned long long*>(&kb)) == 2) {
+                if (std::strcmp(key, "MemTotal:") == 0) caps.total_phys_bytes = kb * 1024ULL;
+                else if (std::strcmp(key, "MemAvailable:") == 0) caps.avail_phys_bytes = kb * 1024ULL;
+                int ch = 0;
+                while ((ch = std::fgetc(f)) != '\n' && ch != EOF) {}
+            }
+            std::fclose(f);
+            caps.avail_commit_bytes = caps.avail_phys_bytes;
+        }
+    }
+    caps.numa_nodes = 1;
 #else
     caps.numa_nodes = 1;
 #endif
@@ -317,9 +352,15 @@ extern "C" bool omni_rx_probe_hardware(OmniRxHardwareCaps* out_caps, uint32_t ab
         sizeof(caps.huge_page_note)
     );
 
-    bool fits_fast_phys = caps.avail_phys_bytes >= (caps.fast_dataset_bytes + RX_FAST_DATASET_MARGIN_BYTES);
-    bool fits_fast_commit = caps.avail_commit_bytes >= (caps.fast_dataset_bytes + RX_FAST_DATASET_MARGIN_BYTES);
-    caps.recommended_mem_mode = (fits_fast_phys && fits_fast_commit)
+    bool fits_budget = fast_dataset_fits_memory_budget(
+        caps.total_phys_bytes,
+        caps.avail_phys_bytes,
+        caps.avail_commit_bytes,
+        caps.fast_dataset_bytes,
+        false,
+        caps.light_cache_bytes
+    );
+    caps.recommended_mem_mode = fits_budget
         ? OMNI_RX_MEM_FAST
         : OMNI_RX_MEM_LIGHT;
 
@@ -450,45 +491,77 @@ extern "C" int32_t omni_rx_context_create(
     rep.allocated_bytes = caps.light_cache_bytes;
     rep.actual_mem_mode = OMNI_RX_MEM_LIGHT;
 
-    // Optional Fast Dataset allocation & parallel initialization
+    // Optional Fast Dataset allocation & parallel initialization (guarded by OS memory budget)
     if (req_mem == OMNI_RX_MEM_FAST) {
-        randomx_flags ds_flags = static_cast<randomx_flags>(flags | RANDOMX_FLAG_FULL_MEM);
-        ctx->dataset = randomx_alloc_dataset(ds_flags);
-        if (!ctx->dataset && (ds_flags & RANDOMX_FLAG_LARGE_PAGES)) {
-            ds_flags = static_cast<randomx_flags>(ds_flags & ~RANDOMX_FLAG_LARGE_PAGES);
-            flags = static_cast<randomx_flags>(flags & ~RANDOMX_FLAG_LARGE_PAGES);
-            rep.fallback_used = true;
-            append_reason(rep.fallback_reason, sizeof(rep.fallback_reason), "2080 MiB dataset large-page alloc failed; retrying 4 KiB pages");
-            ctx->dataset = randomx_alloc_dataset(ds_flags);
-        }
-
-        if (ctx->dataset) {
-            flags = ds_flags;
-            rep.actual_mem_mode = OMNI_RX_MEM_FAST;
-            rep.allocated_bytes += caps.fast_dataset_bytes;
-            uint32_t init_t = cfg->init_threads > 0 ? cfg->init_threads : caps.physical_cores;
-            auto d0 = std::chrono::steady_clock::now();
-            init_dataset_parallel(ctx->dataset, ctx->cache, init_t);
-            auto d1 = std::chrono::steady_clock::now();
-            rep.dataset_init_ms = std::chrono::duration<double, std::milli>(d1 - d0).count();
-        } else if (cfg->allow_fallback) {
-            rep.fallback_used = true;
-            append_reason(
-                rep.fallback_reason,
-                sizeof(rep.fallback_reason),
-                "Insufficient physical/commit RAM for 2080 MiB Fast dataset; fell back to 256 MiB Light mode"
-            );
+        OmniRxHardwareCaps live_mem{};
+        omni_rx_probe_hardware(&live_mem, OMNIHASH_RANDOMX_ABI_VERSION);
+        const bool safe_budget = fast_dataset_fits_memory_budget(
+            live_mem.total_phys_bytes,
+            live_mem.avail_phys_bytes,
+            live_mem.avail_commit_bytes,
+            live_mem.fast_dataset_bytes,
+            true,
+            live_mem.light_cache_bytes
+        );
+        if (!safe_budget) {
+            if (cfg->allow_fallback) {
+                rep.fallback_used = true;
+                append_reason(
+                    rep.fallback_reason,
+                    sizeof(rep.fallback_reason),
+                    "Memory budget guard: skipped 2080 MiB Fast dataset (low free RAM / >86% ceiling); using 256 MiB Light Cache"
+                );
+            } else {
+                randomx_release_cache(ctx->cache);
+                delete ctx;
+                rep.status_code = -7;
+                copy_str(
+                    rep.error_message,
+                    sizeof(rep.error_message),
+                    "Memory budget guard refused 2080 MiB Fast dataset (>86% RAM or <1.5 GiB headroom)"
+                );
+                if (out_report) *out_report = rep;
+                return rep.status_code;
+            }
         } else {
-            randomx_release_cache(ctx->cache);
-            delete ctx;
-            rep.status_code = -7;
-            copy_str(
-                rep.error_message,
-                sizeof(rep.error_message),
-                "2080 MiB Fast dataset allocation failed and fallback disabled"
-            );
-            if (out_report) *out_report = rep;
-            return rep.status_code;
+            randomx_flags ds_flags = static_cast<randomx_flags>(flags | RANDOMX_FLAG_FULL_MEM);
+            ctx->dataset = randomx_alloc_dataset(ds_flags);
+            if (!ctx->dataset && (ds_flags & RANDOMX_FLAG_LARGE_PAGES)) {
+                ds_flags = static_cast<randomx_flags>(ds_flags & ~RANDOMX_FLAG_LARGE_PAGES);
+                flags = static_cast<randomx_flags>(flags & ~RANDOMX_FLAG_LARGE_PAGES);
+                rep.fallback_used = true;
+                append_reason(rep.fallback_reason, sizeof(rep.fallback_reason), "2080 MiB dataset large-page alloc failed; retrying 4 KiB pages");
+                ctx->dataset = randomx_alloc_dataset(ds_flags);
+            }
+
+            if (ctx->dataset) {
+                flags = ds_flags;
+                rep.actual_mem_mode = OMNI_RX_MEM_FAST;
+                rep.allocated_bytes += caps.fast_dataset_bytes;
+                uint32_t init_t = cfg->init_threads > 0 ? cfg->init_threads : caps.physical_cores;
+                auto d0 = std::chrono::steady_clock::now();
+                init_dataset_parallel(ctx->dataset, ctx->cache, init_t);
+                auto d1 = std::chrono::steady_clock::now();
+                rep.dataset_init_ms = std::chrono::duration<double, std::milli>(d1 - d0).count();
+            } else if (cfg->allow_fallback) {
+                rep.fallback_used = true;
+                append_reason(
+                    rep.fallback_reason,
+                    sizeof(rep.fallback_reason),
+                    "Insufficient physical/commit RAM for 2080 MiB Fast dataset; fell back to 256 MiB Light mode"
+                );
+            } else {
+                randomx_release_cache(ctx->cache);
+                delete ctx;
+                rep.status_code = -7;
+                copy_str(
+                    rep.error_message,
+                    sizeof(rep.error_message),
+                    "2080 MiB Fast dataset allocation failed and fallback disabled"
+                );
+                if (out_report) *out_report = rep;
+                return rep.status_code;
+            }
         }
     }
 
@@ -914,7 +987,7 @@ extern "C" int32_t omni_rx_verify_vectors(bool test_fast_if_available, OmniRxVer
             rep.light_jit_ok ? "PASS" : "FAIL",
             rep.soft_aes_ok ? "PASS" : "FAIL",
             rep.commitment_ok ? "PASS" : "FAIL",
-            rep.fast_mode_tested ? (rep.fast_mode_ok ? "PASS" : "FAIL") : "SKIPPED_LOW_RAM"
+            !test_fast_if_available ? "SKIPPED_OPT_OUT" : (rep.fast_mode_tested ? (rep.fast_mode_ok ? "PASS" : "FAIL") : "SKIPPED_LOW_RAM")
         );
     }
 

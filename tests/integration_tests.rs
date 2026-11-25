@@ -1,4 +1,10 @@
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+
+fn runall_integ_guard() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[test]
 fn integration_cli_hardware_and_verify() {
@@ -294,20 +300,27 @@ fn integration_cli_randomx_and_monero_security() {
 
 #[test]
 fn integration_cli_v050_help_and_run_all() {
+    let _guard = runall_integ_guard();
     let bin = env!("CARGO_BIN_EXE_omnihash-engine");
 
-    // 1. CLI usage lists v0.5.0 TUI & unified execution entrypoints
+    // 1. CLI usage lists v0.5.3 TUI, persistent mining, stop & platform entrypoints
     let usage = Command::new(bin)
         .output()
         .expect("Failed executing omnihash-engine with no args");
     assert!(usage.status.success());
     let u_str = String::from_utf8_lossy(&usage.stdout);
-    assert!(u_str.contains("v0.5.0"), "Expected v0.5.0 banner");
+    assert!(u_str.contains("v0.5.3"), "Expected v0.5.3 banner");
     assert!(u_str.contains("tui"), "Expected tui subcommand in usage");
     assert!(
         u_str.contains("run-all"),
         "Expected run-all subcommand in usage"
     );
+    assert!(u_str.contains("stop"), "Expected stop subcommand in usage");
+    assert!(u_str.contains("--continuous"));
+    assert!(u_str.contains("--compare-all"));
+    assert!(u_str.contains("daemon"));
+    assert!(u_str.contains("governor-eval"));
+    assert!(u_str.contains("export-ledger"));
 
     // 2. Run headless `run-all` inside an isolated temp dir so exported reports do not pollute repo
     let tmp_dir = std::env::temp_dir().join("omnihash_v050_run_all_integ");
@@ -356,4 +369,154 @@ fn integration_cli_v050_help_and_run_all() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn integration_cli_v051_dry_run_explain_and_governor() {
+    let _guard = runall_integ_guard();
+    let bin = env!("CARGO_BIN_EXE_omnihash-engine");
+
+    // 1. Explain mining walkthrough command
+    let exp = Command::new(bin)
+        .arg("explain-mining")
+        .output()
+        .expect("Failed explain-mining");
+    assert!(exp.status.success());
+    let exp_s = String::from_utf8_lossy(&exp.stdout);
+    assert!(exp_s.contains("POOL SHARE != BLOCK DISCOVERY"));
+    assert!(exp_s.contains("BITCOIN (SHA-256d)"));
+    assert!(exp_s.contains("MONERO (RandomX v1)"));
+
+    // 2. Deterministic workload & tariff governor check
+    let gov = Command::new(bin)
+        .args(["governor-eval", "--kwh-cost", "0.12"])
+        .output()
+        .expect("Failed governor-eval");
+    assert!(gov.status.success());
+    assert!(String::from_utf8_lossy(&gov.stdout).contains("[GOVERNOR] Decision="));
+
+    // 3. `run-all --dry-run --cpu-only --seconds 3` isolated simulation + persisted session report
+    let tmp_dir = std::env::temp_dir().join("omnihash_v051_dry_run_integ");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let rep_mining = tmp_dir.join("mining_reports");
+    std::fs::create_dir_all(&rep_mining).expect("Failed creating temp dir");
+
+    let dr = Command::new(bin)
+        .args([
+            "run-all",
+            "--dry-run",
+            "--cpu-only",
+            "--seconds",
+            "3",
+            "--reports-dir",
+            &rep_mining.to_string_lossy(),
+        ])
+        .current_dir(&tmp_dir)
+        .output()
+        .expect("Failed running run-all --dry-run");
+    assert!(
+        dr.status.success(),
+        "run-all --dry-run failed: {}",
+        String::from_utf8_lossy(&dr.stderr)
+    );
+    let ds = String::from_utf8_lossy(&dr.stdout);
+    assert!(ds.contains("LIVE MINING OPERATIONS"));
+    assert!(ds.contains("LOCAL DRY-RUN SIMULATOR"));
+    assert!(ds.contains("[PERSISTED] Session report saved to:"));
+    assert!(rep_mining.join("daily_summary.json").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn integration_cli_v052_live_gate_and_dry_run_mode_separation() {
+    let _guard = runall_integ_guard();
+    let bin = env!("CARGO_BIN_EXE_omnihash-engine");
+
+    // 1. Conflicting `--live --dry-run` must be rejected with exit code != 0
+    let conflict = Command::new(bin)
+        .args(["run-all", "--live", "--dry-run"])
+        .output()
+        .expect("Failed conflict CLI check");
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("[CONFLICT]"));
+
+    // 2. `--live` with zero configured pools/wallets must refuse rather than invent endpoints
+    let tmp_live = std::env::temp_dir().join("omnihash_v052_live_gate_empty");
+    let _ = std::fs::remove_dir_all(&tmp_live);
+    std::fs::create_dir_all(&tmp_live).unwrap();
+    let live_blocked = Command::new(bin)
+        .args(["run-all", "--live"])
+        .current_dir(&tmp_live)
+        .output()
+        .expect("Failed live gate check");
+    assert!(!live_blocked.status.success());
+    assert!(String::from_utf8_lossy(&live_blocked.stderr).contains("[LIVE MODE BLOCKED]"));
+    let _ = std::fs::remove_dir_all(&tmp_live);
+
+    // 3. Dry-run JSON session output clearly carries DRY-RUN (SIMULATED_LOCAL) metadata + RSS MB
+    let tmp_dry = std::env::temp_dir().join("omnihash_v052_dry_json_check");
+    let _ = std::fs::remove_dir_all(&tmp_dry);
+    let rep_dir = tmp_dry.join("reports_dry");
+    std::fs::create_dir_all(&rep_dir).unwrap();
+    let dry_out = Command::new(bin)
+        .args([
+            "run-all",
+            "--dry-run",
+            "--cpu-only",
+            "--seconds",
+            "3",
+            "--threads",
+            "2",
+            "--reports-dir",
+            &rep_dir.to_string_lossy(),
+        ])
+        .current_dir(&tmp_dry)
+        .output()
+        .expect("Failed dry-run v0.5.2 CLI check");
+    assert!(dry_out.status.success());
+    let mut found_session_json = false;
+    for ent in std::fs::read_dir(&rep_dir).unwrap().flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with("session_") && name.ends_with(".json") {
+            found_session_json = true;
+            let body = std::fs::read_to_string(ent.path()).unwrap();
+            assert!(body.contains("\"operating_mode\": \"DRY-RUN (SIMULATED_LOCAL)\""));
+            assert!(body.contains("\"is_simulated\": true"));
+            assert!(body.contains("\"latest_process_rss_mb\""));
+            assert!(body.contains("\"session_avg_hashrate_hs\""));
+        }
+    }
+    assert!(found_session_json, "Expected session JSON report");
+
+    // 4. `stop` command writes clean stop signal in cwd & `--continuous` without config refuses cleanly
+    let tmp_stop = std::env::temp_dir().join("omnihash_v053_stop_and_guard");
+    let _ = std::fs::remove_dir_all(&tmp_stop);
+    std::fs::create_dir_all(&tmp_stop).unwrap();
+
+    let stop_out = Command::new(bin)
+        .arg("stop")
+        .current_dir(&tmp_stop)
+        .output()
+        .expect("Failed running omnihash-engine stop");
+    assert!(stop_out.status.success());
+    assert!(tmp_stop.join("omnihash_runall.stop").exists());
+
+    let missing_cfg = Command::new(bin)
+        .args([
+            "run-all",
+            "--continuous",
+            "--wallet-config",
+            "does_not_exist_wallets.toml",
+        ])
+        .current_dir(&tmp_stop)
+        .output()
+        .expect("Failed running missing wallet-config check");
+    assert!(
+        !missing_cfg.status.success(),
+        "Missing --wallet-config MUST exit non-zero"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dry);
+    let _ = std::fs::remove_dir_all(&tmp_stop);
 }

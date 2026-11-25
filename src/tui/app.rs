@@ -15,7 +15,11 @@ pub struct TuiState {
     pub search_mode: bool,
     pub search_query: String,
     pub show_help: bool,
+    pub show_explain_modal: bool,
+    pub show_event_log_modal: bool,
+    pub show_history_modal: bool,
     pub pending_stress_auth: bool,
+    pub pending_live_mining_auth: bool,
     pub should_quit: bool,
     pub sidebar_rects: Vec<(Rect, ScreenId)>,
     pub settings_cursor: usize,
@@ -31,7 +35,11 @@ impl Default for TuiState {
             search_mode: false,
             search_query: String::new(),
             show_help: false,
+            show_explain_modal: false,
+            show_event_log_modal: false,
+            show_history_modal: false,
             pending_stress_auth: false,
+            pending_live_mining_auth: false,
             should_quit: false,
             sidebar_rects: Vec::new(),
             settings_cursor: 0,
@@ -87,13 +95,43 @@ impl TuiState {
             return;
         }
 
-        // Help modal toggle
-        if self.show_help {
+        // Authorization confirmation modal for live pool mining
+        if self.pending_live_mining_auth {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.pending_live_mining_auth = false;
+                    self.screen = ScreenId::MiningEngine;
+                    if let Some(c) = coord {
+                        c.send(EngineCommand::StartAuthorizedLiveMining);
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.pending_live_mining_auth = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Help & v0.5.1 Function-Key modals
+        if self.show_help
+            || self.show_explain_modal
+            || self.show_event_log_modal
+            || self.show_history_modal
+        {
             if matches!(
                 key.code,
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
+                KeyCode::Esc
+                    | KeyCode::Char('?')
+                    | KeyCode::Char('q')
+                    | KeyCode::F(1)
+                    | KeyCode::F(5)
+                    | KeyCode::F(6)
             ) {
                 self.show_help = false;
+                self.show_explain_modal = false;
+                self.show_event_log_modal = false;
+                self.show_history_modal = false;
             }
             return;
         }
@@ -115,8 +153,33 @@ impl TuiState {
         }
 
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                if let Some(c) = coord {
+                    c.send(EngineCommand::StopLiveMining);
+                }
+                self.should_quit = true;
+            }
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::F(1) => self.show_explain_modal = !self.show_explain_modal,
+            KeyCode::F(2) => self.screen = ScreenId::Hardware,
+            KeyCode::F(3) => self.screen = ScreenId::MiningEngine,
+            KeyCode::F(4) => self.screen = ScreenId::WalletSecurity,
+            KeyCode::F(5) => self.show_event_log_modal = !self.show_event_log_modal,
+            KeyCode::F(6) => self.show_history_modal = !self.show_history_modal,
+            KeyCode::Char('S') => {
+                if let Some(c) = coord {
+                    c.send(EngineCommand::StopLiveMining);
+                }
+            }
+            KeyCode::Char('L') => {
+                self.pending_live_mining_auth = true;
+            }
+            KeyCode::Char('D') => {
+                self.screen = ScreenId::MiningEngine;
+                if let Some(c) = coord {
+                    c.send(EngineCommand::StartDryRunMining);
+                }
+            }
             KeyCode::Char('/') => {
                 self.search_mode = true;
             }

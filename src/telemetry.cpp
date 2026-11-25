@@ -1,6 +1,9 @@
 #include "omnihash_bridge.h"
 
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +31,7 @@ static_assert(offsetof(OmniHashResult, error_message) == 156, "OmniHashResult::e
   #include <fcntl.h>
   #include <pthread.h>
   #include <sched.h>
+  #include <signal.h>
   #include <unistd.h>
   #if defined(__x86_64__) || defined(__i386__)
     #include <cpuid.h>
@@ -560,6 +564,21 @@ extern "C" void omnihash_get_telemetry(OmniHashTelemetrySnapshot* out_snap) {
 
 #ifdef _WIN32
 namespace {
+struct PROCESS_MEMORY_COUNTERS_COMPAT {
+    DWORD  cb;
+    DWORD  PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+};
+using fn_K32GetProcessMemoryInfo = BOOL (WINAPI*)(HANDLE, PROCESS_MEMORY_COUNTERS_COMPAT*, DWORD);
+static fn_K32GetProcessMemoryInfo g_k32GetProcMem = nullptr;
+
 struct SYS_PROC_PERF_INFO_COMPAT {
     LARGE_INTEGER IdleTime;
     LARGE_INTEGER KernelTime;
@@ -588,6 +607,7 @@ extern "C" bool omnihash_get_detailed_telemetry(OmniHashDetailedTelemetry* out_d
 
 #ifdef _WIN32
     std::snprintf(det.os_telemetry_backend, sizeof(det.os_telemetry_backend), "Win32_NtQuery_CallNtPower");
+    std::snprintf(det.cpu_sensor_status, sizeof(det.cpu_sensor_status), "POWER:OS_TDP_ESTIMATE|TEMP:UNAVAILABLE_NO_RING0_MSR");
     MEMORYSTATUSEX mem_st{};
     mem_st.dwLength = sizeof(mem_st);
     if (GlobalMemoryStatusEx(&mem_st)) {
@@ -596,6 +616,22 @@ extern "C" bool omnihash_get_detailed_telemetry(OmniHashDetailedTelemetry* out_d
         det.commit_total_bytes = static_cast<uint64_t>(mem_st.ullTotalPageFile);
         det.commit_avail_bytes = static_cast<uint64_t>(mem_st.ullAvailPageFile);
         det.ram_used_pct = static_cast<double>(mem_st.dwMemoryLoad);
+    }
+    if (!g_k32GetProcMem) {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32) {
+            g_k32GetProcMem = reinterpret_cast<fn_K32GetProcessMemoryInfo>(
+                GetProcAddress(k32, "K32GetProcessMemoryInfo")
+            );
+        }
+    }
+    if (g_k32GetProcMem) {
+        PROCESS_MEMORY_COUNTERS_COMPAT pmc{};
+        pmc.cb = sizeof(pmc);
+        if (g_k32GetProcMem(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            det.process_rss_bytes = static_cast<uint64_t>(pmc.WorkingSetSize);
+            det.process_private_bytes = static_cast<uint64_t>(pmc.PagefileUsage);
+        }
     }
 
     if (!g_powrprof) {
@@ -666,6 +702,33 @@ extern "C" bool omnihash_get_detailed_telemetry(OmniHashDetailedTelemetry* out_d
     }
 #elif defined(__linux__)
     std::snprintf(det.os_telemetry_backend, sizeof(det.os_telemetry_backend), "Linux_ProcFS_SysFS");
+    std::snprintf(
+        det.cpu_sensor_status,
+        sizeof(det.cpu_sensor_status),
+        g_cpu_has_rapl ? "POWER:RAPL_MSR|TEMP:SYSFS_THERMAL" : "POWER:OS_TDP_ESTIMATE|TEMP:SYSFS_THERMAL"
+    );
+    {
+        std::ifstream minfo("/proc/meminfo");
+        std::string key, unit;
+        uint64_t kb = 0;
+        while (minfo >> key >> kb) {
+            if (key == "MemTotal:") det.ram_total_bytes = kb * 1024ULL;
+            else if (key == "MemAvailable:") det.ram_avail_bytes = kb * 1024ULL;
+            std::getline(minfo, unit);
+        }
+        if (det.ram_total_bytes > 0) {
+            double used = static_cast<double>(det.ram_total_bytes - std::min(det.ram_total_bytes, det.ram_avail_bytes));
+            det.ram_used_pct = (used * 100.0) / static_cast<double>(det.ram_total_bytes);
+        }
+        std::ifstream statm("/proc/self/statm");
+        uint64_t sz_pg = 0, rss_pg = 0;
+        if (statm >> sz_pg >> rss_pg) {
+            long psize = sysconf(_SC_PAGE_SIZE);
+            uint64_t ps = psize > 0 ? static_cast<uint64_t>(psize) : 4096ULL;
+            det.process_rss_bytes = rss_pg * ps;
+            det.process_private_bytes = sz_pg * ps;
+        }
+    }
     for (uint32_t i = 0; i < n_cores; ++i) {
         char path[96]{};
         std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq", i);
@@ -675,7 +738,14 @@ extern "C" bool omnihash_get_detailed_telemetry(OmniHashDetailedTelemetry* out_d
     }
 #else
     std::snprintf(det.os_telemetry_backend, sizeof(det.os_telemetry_backend), "Generic_Fallback");
+    std::snprintf(det.cpu_sensor_status, sizeof(det.cpu_sensor_status), "POWER:OS_TDP_ESTIMATE|TEMP:UNAVAILABLE");
 #endif
+
+    if (g_nvml.loaded) {
+        std::snprintf(det.gpu_sensor_status, sizeof(det.gpu_sensor_status), "NVML_LIVE");
+    } else {
+        std::snprintf(det.gpu_sensor_status, sizeof(det.gpu_sensor_status), "NVML_UNAVAILABLE");
+    }
 
     if (g_nvml.loaded && g_nvml.pGetThrottle) {
         unsigned long long reasons = 0ULL;
@@ -754,5 +824,77 @@ extern "C" void omnihash_cleanup(void) {
     if (g_powrprof) { FreeLibrary(g_powrprof); g_powrprof = nullptr; }
 #else
     if (g_nvml.lib) { dlclose(g_nvml.lib); g_nvml.lib = nullptr; }
+#endif
+}
+
+namespace {
+
+std::atomic<bool> g_ctrl_c_requested{false};
+std::atomic<bool> g_ctrl_handler_installed{false};
+
+#ifdef _WIN32
+BOOL WINAPI omnihash_win32_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_ctrl_c_requested.store(true, std::memory_order_release);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#else
+void omnihash_posix_sig_handler(int sig) {
+    (void)sig;
+    g_ctrl_c_requested.store(true, std::memory_order_release);
+}
+#endif
+
+} // namespace
+
+extern "C" bool omnihash_register_ctrl_handler(void) {
+    bool expected = false;
+    if (!g_ctrl_handler_installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return true;
+    }
+#ifdef _WIN32
+    return SetConsoleCtrlHandler(omnihash_win32_ctrl_handler, TRUE) != FALSE;
+#else
+    std::signal(SIGINT, omnihash_posix_sig_handler);
+    std::signal(SIGTERM, omnihash_posix_sig_handler);
+    return true;
+#endif
+}
+
+extern "C" bool omnihash_ctrl_c_requested(void) {
+    return g_ctrl_c_requested.load(std::memory_order_acquire);
+}
+
+extern "C" void omnihash_clear_ctrl_c_requested(void) {
+    g_ctrl_c_requested.store(false, std::memory_order_release);
+}
+
+extern "C" bool omnihash_is_pid_alive(uint32_t pid) {
+    if (pid == 0) {
+        return false;
+    }
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) {
+        // ERROR_ACCESS_DENIED means the process exists under higher privilege
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD exit_code = 0;
+    bool alive = (GetExitCodeProcess(h, &exit_code) != FALSE) && (exit_code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+#else
+    if (kill(static_cast<pid_t>(pid), 0) == 0) {
+        return true;
+    }
+    return errno == EPERM;
 #endif
 }

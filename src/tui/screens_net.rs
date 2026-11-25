@@ -11,7 +11,7 @@ use crate::reports_gen::list_existing_reports;
 use super::app::TuiState;
 use super::theme::{
     ACCENT_CYAN, ACCENT_TEAL, BG_HIGHLIGHT, BG_SURFACE, BORDER_FOCUS, STATUS_DIM, STATUS_ERR,
-    STATUS_OK, STATUS_WARN, TEXT_PRIMARY,
+    STATUS_OK, STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY,
 };
 use super::widgets::{
     card_block, fmt_compact_usd, fmt_hashrate, fmt_inr_opt, fmt_pct_opt, fmt_supply, fmt_usd_opt,
@@ -747,7 +747,7 @@ pub fn render_help_modal(f: &mut Frame, area: Rect) {
     f.render_widget(Clear, box_area);
     let help = vec![
         Line::from(Span::styled(
-            "OmniHash-Engine v0.5.0 Keyboard & Mouse Guide",
+            "OmniHash-Engine v0.5.3 Keyboard & Mouse Guide",
             Style::default()
                 .fg(ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),
@@ -756,22 +756,209 @@ pub fn render_help_modal(f: &mut Frame, area: Rect) {
         Line::from(
             "  [1..9, 0, d, o, s] Jump directly to any of the 13 screens (or click sidebar)",
         ),
+        Line::from("  [F1] / [F2] / [F3] Mining Explanation | Hardware | Live Pool & Shares"),
+        Line::from("  [F4] / [F5] / [F6] Earnings & Payouts | Mining Event Log | Session History"),
+        Line::from(
+            "  [L] / [D] / [S]    Live Pool Auth | Start Dry-Run Sim | Graceful Stop Mining",
+        ),
         Line::from("  [Tab / Shift+Tab]  Cycle screens left / right"),
         Line::from("  [[ / ]]            Cycle active coin (BTC / XMR / LTC / ETH / ETC / ERG)"),
         Line::from("  [/] / [Esc]        Filter Benchmarks or Market table live"),
-        Line::from("  [v]                Run Cryptographic & Wallet Security verification suite"),
-        Line::from("  [b] / [x]          Run 3s BTC GPU / XMR RandomX calibration benchmark"),
-        Line::from("  [R]                Start unified `run-all` verification & report pipeline"),
-        Line::from("  [t]                Authorize & launch 6s CPU+GPU co-execution stress test"),
-        Line::from("  [e]                Export timestamped JSON + CSV + Markdown report bundle"),
-        Line::from("  [p] / [r] / [K]    Pause/Resume refresh | Force Probe | Cancel Active Run"),
+        Line::from("  [v] / [b] / [x]    Verify Suite | BTC Calibration | XMR Calibration"),
+        Line::from("  [R] / [t] / [e]    Run-All Pipeline | Co-Exec Stress | Export Reports"),
+        Line::from("  [p] / [r] / [K]    Pause/Resume | Refresh Probe | Cancel Active Run"),
         Line::from("  [u] / [+ / -]      Toggle USD/INR | Adjust electricity kWh / Settings"),
-        Line::from("  [?] / [q]          Toggle Help | Quit cleanly"),
+        Line::from("  [?] / [Q]          Toggle Help | Stop Workers & Quit cleanly"),
     ];
     f.render_widget(
         Paragraph::new(help)
             .wrap(Wrap { trim: true })
             .block(card_block("Interactive Help (?)", true).style(Style::default().bg(BG_SURFACE))),
+        box_area,
+    );
+}
+
+pub fn render_live_mining_auth_modal(f: &mut Frame, area: Rect, snap: &EngineSnapshot) {
+    let box_area = centered_rect(68, 42, area);
+    f.render_widget(Clear, box_area);
+    let elig: Vec<String> = snap
+        .mining
+        .workers
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.status,
+                crate::mining_engine::WorkerEligibilityStatus::Eligible
+                    | crate::mining_engine::WorkerEligibilityStatus::Running
+            )
+        })
+        .map(|w| {
+            format!(
+                "{} -> {} ({})",
+                w.coin.ticker(),
+                w.pool_endpoint,
+                w.masked_payout_address
+            )
+        })
+        .collect();
+    let lines = vec![
+        Line::from(Span::styled(
+            "EXPLICIT LIVE POOL MINING AUTHORIZATION REQUIRED",
+            Style::default()
+                .fg(STATUS_WARN)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from("OmniHash will start continuous hardware hashing and submit real PoW shares ONLY for validated configured targets:"),
+        Line::from(if elig.is_empty() {
+            "  <No configured pools found — configure `wallet add` / `wallet monero connect` or press [D] for --dry-run>".to_string()
+        } else {
+            format!("  {}", elig.join(" | "))
+        }),
+        Line::from(""),
+        Line::from("Thermal guardrails and watch-only key isolation remain active."),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  [Y] ", Style::default().fg(STATUS_OK).add_modifier(Modifier::BOLD)),
+            Span::raw("Authorize & Start Live Mining    "),
+            Span::styled("[N / Esc] ", Style::default().fg(STATUS_ERR).add_modifier(Modifier::BOLD)),
+            Span::raw("Stay Read-Only"),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            card_block("Confirm Live Pool Mining Session", true)
+                .border_style(Style::default().fg(BORDER_FOCUS))
+                .style(Style::default().bg(BG_SURFACE)),
+        ),
+        box_area,
+    );
+}
+
+pub fn render_explain_modal(f: &mut Frame, area: Rect) {
+    let box_area = centered_rect(84, 78, area);
+    f.render_widget(Clear, box_area);
+    let lines: Vec<Line> = crate::mining_engine::mining_explanation_lines()
+        .into_iter()
+        .map(|s| {
+            let style = if s.starts_with('[') || s.starts_with("===") {
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT_PRIMARY)
+            };
+            Line::from(Span::styled(s, style))
+        })
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            card_block("How OmniHash Live Mining Works ([F1] / [Esc] close)", true)
+                .style(Style::default().bg(BG_SURFACE)),
+        ),
+        box_area,
+    );
+}
+
+pub fn render_event_log_modal(f: &mut Frame, area: Rect, snap: &EngineSnapshot) {
+    let box_area = centered_rect(82, 72, area);
+    f.render_widget(Clear, box_area);
+    let mut lines: Vec<Line> = snap
+        .mining
+        .events
+        .iter()
+        .rev()
+        .take(28)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|ev| {
+            let color = match ev.tag.as_str() {
+                "ACCEPT" => STATUS_OK,
+                "REJECT" | "WARN" => STATUS_ERR,
+                "SHARE" | "SUBMIT" => ACCENT_CYAN,
+                "MINING" | "TELEMETRY" => ACCENT_TEAL,
+                _ => TEXT_PRIMARY,
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("[{}] ", ev.time_hms),
+                    Style::default().fg(TEXT_MUTED),
+                ),
+                Span::styled(
+                    format!("[{}] ", ev.tag),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(ev.message.clone()),
+            ])
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::from("No live mining events emitted yet."));
+    }
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            card_block("Live Mining Event Stream ([F5] / [Esc] close)", true)
+                .style(Style::default().bg(BG_SURFACE)),
+        ),
+        box_area,
+    );
+}
+
+pub fn render_history_modal(f: &mut Frame, area: Rect, snap: &EngineSnapshot) {
+    let box_area = centered_rect(82, 68, area);
+    f.render_widget(Clear, box_area);
+    let rows: Vec<Row> = snap
+        .mining
+        .history
+        .iter()
+        .take(20)
+        .map(|h| {
+            Row::new(vec![
+                h.session_id.clone(),
+                if h.is_simulated {
+                    "SIM_LOCAL"
+                } else {
+                    "LIVE_POOL"
+                }
+                .to_string(),
+                h.mode.clone(),
+                crate::mining_engine::format_duration_hms(h.runtime_secs),
+                h.total_hashes.to_string(),
+                format!("{}/{}", h.shares_accepted, h.shares_rejected),
+            ])
+        })
+        .collect();
+    f.render_widget(
+        Table::new(
+            rows,
+            [
+                Constraint::Length(22),
+                Constraint::Length(11),
+                Constraint::Length(12),
+                Constraint::Length(10),
+                Constraint::Length(14),
+                Constraint::Length(12),
+            ],
+        )
+        .header(
+            Row::new([
+                "Session ID",
+                "Type",
+                "Mode",
+                "Runtime",
+                "Hashes",
+                "Acc / Rej",
+            ])
+            .style(Style::default().fg(ACCENT_TEAL)),
+        )
+        .block(
+            card_block(
+                "Persisted Mining History (reports/mining/daily_summary.json | [F6]/[Esc] close)",
+                true,
+            )
+            .style(Style::default().bg(BG_SURFACE)),
+        ),
         box_area,
     );
 }

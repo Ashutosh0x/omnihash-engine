@@ -1,16 +1,19 @@
 use crate::config;
-use crate::ffi::{self, OmniHashWorkPayload, OMNI_ALGO_SHA256D, OMNI_CPU_AUTO};
-use std::collections::HashMap;
+use crate::ffi::{
+    self, OmniHashWorkPayload, OMNI_ALGO_SHA256D, OMNI_CPU_AUTO, OMNI_WORK_FAST_BENCH,
+    OMNI_WORK_GPU_YIELD, OMNI_WORK_SKIP_LAST_HASH,
+};
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::raw::c_void;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -337,8 +340,15 @@ pub fn format_submit_json(
     )
 }
 
+fn drain_buffered_line(buf: &mut Vec<u8>) -> Option<String> {
+    buf.iter().position(|&b| b == b'\n').map(|pos| {
+        let chunk: Vec<u8> = buf.drain(..=pos).collect();
+        String::from_utf8_lossy(&chunk).trim().to_string()
+    })
+}
+
 enum StratumStream {
-    Plain(BufReader<TcpStream>, TcpStream),
+    Plain(TcpStream, Vec<u8>),
     Tls(*mut c_void, Vec<u8>),
 }
 
@@ -389,14 +399,13 @@ impl StratumStream {
                 .map_err(|e| format!("TCP connection failed ({}): {}", addr_str, e))?;
             sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
             sock.set_write_timeout(Some(Duration::from_secs(10))).ok();
-            let reader_sock = sock.try_clone().map_err(|e| e.to_string())?;
-            Ok(StratumStream::Plain(BufReader::new(reader_sock), sock))
+            Ok(StratumStream::Plain(sock, Vec::new()))
         }
     }
 
     fn write_line(&mut self, msg: &str) -> Result<(), String> {
         match self {
-            StratumStream::Plain(_, sock) => {
+            StratumStream::Plain(sock, _) => {
                 sock.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
                 sock.flush().map_err(|e| e.to_string())
             }
@@ -414,36 +423,85 @@ impl StratumStream {
     }
 
     fn read_line(&mut self) -> Result<Option<String>, String> {
+        let mut tmp = [0u8; 4096];
         match self {
-            StratumStream::Plain(reader, _) => {
-                let mut line = String::new();
-                let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            StratumStream::Plain(sock, buf) => loop {
+                if let Some(line) = drain_buffered_line(buf) {
+                    return Ok(Some(line));
+                }
+                let n = sock.read(&mut tmp).map_err(|e| e.to_string())?;
                 if n == 0 {
-                    Ok(None)
-                } else {
-                    Ok(Some(line.trim().to_string()))
+                    return Ok(None);
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            },
+            StratumStream::Tls(handle, buf) => loop {
+                if let Some(line) = drain_buffered_line(buf) {
+                    return Ok(Some(line));
+                }
+                let n =
+                    unsafe { ffi::omnihash_tls_recv(*handle, tmp.as_mut_ptr(), tmp.len() as u32) };
+                if n == 0 {
+                    return Ok(None);
+                }
+                if n < 0 {
+                    return Err("TLS read failed or timed out".to_string());
+                }
+                buf.extend_from_slice(&tmp[..n as usize]);
+            },
+        }
+    }
+
+    fn enable_poll_timeout(&self) {
+        if let StratumStream::Plain(ref sock, _) = self {
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+        }
+    }
+
+    fn try_read_line(&mut self) -> Result<Option<String>, String> {
+        match self {
+            StratumStream::Plain(sock, buf) => {
+                if let Some(line) = drain_buffered_line(buf) {
+                    return Ok(Some(line));
+                }
+                let mut tmp = [0u8; 4096];
+                match sock.read(&mut tmp) {
+                    Ok(0) => Err("Pool closed TCP connection".to_string()),
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        Ok(drain_buffered_line(buf))
+                    }
+                    Err(ref e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(format!("Pool read error: {}", e)),
                 }
             }
             StratumStream::Tls(handle, buf) => {
-                let mut tmp = [0u8; 4096];
-                loop {
-                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
-                        return Ok(Some(
-                            String::from_utf8_lossy(&line_bytes).trim().to_string(),
-                        ));
-                    }
-                    let n = unsafe {
-                        ffi::omnihash_tls_recv(*handle, tmp.as_mut_ptr(), tmp.len() as u32)
-                    };
-                    if n == 0 {
-                        return Ok(None);
-                    }
-                    if n < 0 {
-                        return Err("TLS read failed or timed out".to_string());
-                    }
-                    buf.extend_from_slice(&tmp[..n as usize]);
+                if let Some(line) = drain_buffered_line(buf) {
+                    return Ok(Some(line));
                 }
+                let ready = unsafe { ffi::omnihash_tls_poll_readable(*handle, 50) };
+                if ready == 0 {
+                    return Ok(None);
+                }
+                if ready < 0 {
+                    return Err("TLS poll error".to_string());
+                }
+                let mut tmp = [0u8; 4096];
+                let n =
+                    unsafe { ffi::omnihash_tls_recv(*handle, tmp.as_mut_ptr(), tmp.len() as u32) };
+                if n == 0 {
+                    return Err("Pool closed TLS connection".to_string());
+                }
+                if n < 0 {
+                    return Err(format!("TLS read error ({})", n));
+                }
+                buf.extend_from_slice(&tmp[..n as usize]);
+                Ok(drain_buffered_line(buf))
             }
         }
     }
@@ -871,4 +929,1159 @@ pub fn run_local_stratum_simulator(micro_difficulty: f64) -> Result<StratumStats
         stats.shares_rejected
     );
     Ok(stats)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StratumAlgorithm {
+    BitcoinSha256d,
+    LitecoinScrypt,
+}
+
+impl StratumAlgorithm {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BitcoinSha256d => "SHA-256d",
+            Self::LitecoinScrypt => "Scrypt-1024-1-1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StratumLiveState {
+    pub connected: bool,
+    pub status: String,
+    pub pool_endpoint: String,
+    pub latency_ms: Option<u64>,
+    pub worker_label: String,
+    pub extranonce1: String,
+    pub pool_difficulty: f64,
+    pub current_job_id: String,
+    pub job_received_unix: u64,
+    pub nonce_range: String,
+    pub hashes_computed: u64,
+    pub cpu_hashes_computed: u64,
+    pub gpu_hashes_computed: u64,
+    pub cpu_live_hashrate_hs: f64,
+    pub gpu_live_hashrate_hs: f64,
+    pub avg_hashrate_hs: f64,
+    pub live_hashrate_hs: f64,
+    pub peak_hashrate_hs: f64,
+    pub pool_reported_hashrate_hs: Option<f64>,
+    pub shares_found: u64,
+    pub shares_submitted: u64,
+    pub shares_accepted: u64,
+    pub shares_rejected: u64,
+    pub shares_stale: u64,
+    pub reconnects: u32,
+    pub failover_count: u32,
+    pub last_accepted_unix: Option<u64>,
+    pub estimated_coin_reward: f64,
+    pub events: Vec<(u64, String, String)>,
+}
+
+#[derive(Clone)]
+pub struct StratumLiveRunConfig {
+    pub algo: StratumAlgorithm,
+    pub host: String,
+    pub port: u16,
+    pub use_tls: bool,
+    pub user: String,
+    pub pass: String,
+    pub use_cpu: bool,
+    pub use_gpu: bool,
+    pub cpu_threads: usize,
+    pub cpu_affinity_offset: usize,
+    pub backup_pools: Vec<(String, u16, bool)>,
+    pub max_job_age_secs: u64,
+    pub retry_base_ms: u64,
+    pub retry_max_ms: u64,
+    pub is_simulated: bool,
+    pub max_duration_secs: u64,
+    pub max_gpu_temp_c: f64,
+    pub network_diff_hint: f64,
+    pub block_reward_hint: f64,
+    pub stop_flag: Arc<AtomicBool>,
+    pub state: Arc<Mutex<StratumLiveState>>,
+    pub gpu_mutex: Arc<Mutex<()>>,
+}
+
+#[derive(Clone)]
+struct ActiveStratumJob {
+    job: StratumJob,
+    en1: String,
+    en2_size: usize,
+    diff: f64,
+    epoch: u64,
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn push_stratum_event(state: &Arc<Mutex<StratumLiveState>>, tag: &str, msg: String) {
+    if let Ok(mut g) = state.lock() {
+        g.events.push((unix_secs_now(), tag.to_string(), msg));
+        if g.events.len() > 256 {
+            let extra = g.events.len() - 256;
+            g.events.drain(..extra);
+        }
+    }
+}
+
+/// Runs a continuous, non-blocking CPU/GPU Stratum V1 mining session against an authorized
+/// pool or an explicit local `--dry-run` simulator, updating rolling hashes, shares, and events live.
+pub fn run_stratum_live_miner(cfg: &StratumLiveRunConfig) -> Result<StratumStats, String> {
+    let mut stats = StratumStats::default();
+    let session_start = Instant::now();
+    let (prior_total, prior_cpu, prior_gpu) = if let Ok(g) = cfg.state.lock() {
+        stats.shares_submitted = g.shares_submitted as u32;
+        stats.shares_accepted = g.shares_accepted as u32;
+        stats.shares_rejected = g.shares_rejected as u32;
+        stats.reconnects = g.reconnects;
+        (
+            g.hashes_computed,
+            g.cpu_hashes_computed,
+            g.gpu_hashes_computed,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let total_hashes = Arc::new(AtomicU64::new(prior_total));
+    let cpu_hashes = Arc::new(AtomicU64::new(prior_cpu));
+    let gpu_hashes = Arc::new(AtomicU64::new(prior_gpu));
+    let current_nonce_hint = Arc::new(AtomicU64::new(0));
+
+    let backend_tag = match (cfg.use_gpu, cfg.use_cpu) {
+        (true, true) => format!("GPU-01 + CPU ({}T)", cfg.cpu_threads.max(1)),
+        (true, false) => "GPU-01 (OpenCL)".to_string(),
+        (false, true) => format!("CPU ({}T)", cfg.cpu_threads.max(1)),
+        (false, false) => "NONE".to_string(),
+    };
+
+    if let Ok(mut g) = cfg.state.lock() {
+        g.pool_endpoint = format!("{}:{} (TLS={})", cfg.host, cfg.port, cfg.use_tls);
+        g.worker_label = backend_tag.clone();
+        g.status = "CONNECTING".to_string();
+    }
+    if !cfg.use_cpu && !cfg.use_gpu {
+        return Err("No CPU or GPU workers enabled for Stratum session".to_string());
+    }
+
+    let mut extranonce1 = String::from("00000000");
+    let mut extranonce2_size: usize = 4;
+    let mut current_diff = 1.0f64;
+    let mut next_submit_id = 10u64;
+    let mut pending_submits: HashMap<u64, (String, f64)> = HashMap::new();
+    let mut seen_shares: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut rolling_total: Vec<(u64, u64, u64, u64)> = vec![(0, prior_total, prior_cpu, prior_gpu)];
+    let mut attempt = 0u32;
+    let mut ep_idx = 0usize;
+    let mut endpoints: Vec<(String, u16, bool)> = vec![(cfg.host.clone(), cfg.port, cfg.use_tls)];
+    for b in &cfg.backup_pools {
+        if !b.0.trim().is_empty() && b.1 > 0 {
+            endpoints.push(b.clone());
+        }
+    }
+    let retry_base = cfg.retry_base_ms.max(100);
+    let retry_max = cfg.retry_max_ms.max(500);
+    let max_job_age = cfg.max_job_age_secs;
+
+    while !cfg.stop_flag.load(Ordering::Acquire) {
+        if cfg.max_duration_secs > 0 && session_start.elapsed().as_secs() >= cfg.max_duration_secs {
+            break;
+        }
+        attempt += 1;
+        let (ref cur_host, cur_port, cur_tls) = endpoints[ep_idx % endpoints.len()];
+        if let Ok(mut g) = cfg.state.lock() {
+            g.pool_endpoint = format!("{}:{} (TLS={})", cur_host, cur_port, cur_tls);
+        }
+        let conn_t0 = Instant::now();
+        let mut stream = match StratumStream::connect(cur_host, cur_port, cur_tls) {
+            Ok(s) => {
+                stats.connections += 1;
+                s.enable_poll_timeout();
+                s
+            }
+            Err(e) => {
+                stats.reconnects += 1;
+                let switched = if endpoints.len() > 1 {
+                    ep_idx = (ep_idx + 1) % endpoints.len();
+                    true
+                } else {
+                    false
+                };
+                push_stratum_event(
+                    &cfg.state,
+                    "WARN",
+                    format!(
+                        "{} pool connect failed ({}): {}{}",
+                        cfg.algo.name(),
+                        cur_host,
+                        e,
+                        if switched {
+                            " — rotating to failover pool"
+                        } else {
+                            " — retrying"
+                        }
+                    ),
+                );
+                if let Ok(mut g) = cfg.state.lock() {
+                    g.connected = false;
+                    g.status = "RECONNECTING".to_string();
+                    g.reconnects = stats.reconnects;
+                    if switched {
+                        g.failover_count += 1;
+                    }
+                }
+                let wait_ms = (retry_base.saturating_mul(1u64 << attempt.min(5))).min(retry_max);
+                let mut elapsed = 0u64;
+                while elapsed < wait_ms && !cfg.stop_flag.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(50));
+                    elapsed += 50;
+                }
+                continue;
+            }
+        };
+
+        let _ = stream.write_line(
+            "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"OmniHash-Engine/0.5.3\"]}\n",
+        );
+        let auth = format!(
+            "{{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"{}\",\"{}\"]}}\n",
+            cfg.user, cfg.pass
+        );
+        if let Err(e) = stream.write_line(&auth) {
+            stats.reconnects += 1;
+            push_stratum_event(
+                &cfg.state,
+                "WARN",
+                format!("Stratum auth write failed: {}", e),
+            );
+            continue;
+        }
+
+        let shared_job: Arc<Mutex<Option<ActiveStratumJob>>> = Arc::new(Mutex::new(None));
+        let job_epoch = Arc::new(AtomicU64::new(0));
+        let en2_counter = Arc::new(AtomicU64::new(1));
+        let workers_stop = Arc::new(AtomicBool::new(false));
+        let (share_tx, share_rx) =
+            std::sync::mpsc::channel::<(String, String, String, String, f64, u64)>();
+
+        let mut worker_handles = Vec::new();
+        if cfg.use_gpu {
+            let job_arc = Arc::clone(&shared_job);
+            let epoch_arc = Arc::clone(&job_epoch);
+            let en2_arc = Arc::clone(&en2_counter);
+            let w_stop = Arc::clone(&workers_stop);
+            let g_stop = Arc::clone(&cfg.stop_flag);
+            let tot_arc = Arc::clone(&total_hashes);
+            let gpu_arc = Arc::clone(&gpu_hashes);
+            let nonce_arc = Arc::clone(&current_nonce_hint);
+            let gpu_mtx = Arc::clone(&cfg.gpu_mutex);
+            let tx = share_tx.clone();
+            let algo = cfg.algo;
+            worker_handles.push(thread::spawn(move || {
+                let mut local_epoch = 0u64;
+                let mut cached_job: Option<ActiveStratumJob> = None;
+                let mut nonce = 0u32;
+                let mut en2_val = en2_arc.fetch_add(1, Ordering::Relaxed);
+                let mut header = [0u8; 80];
+                // Adaptive OpenCL batch steering toward ~18 ms per launch eliminates 1s quantization jitter
+                let mut adaptive_btc_batch: u32 = 8_388_608;
+
+                while !w_stop.load(Ordering::Relaxed) && !g_stop.load(Ordering::Acquire) {
+                    let ep = epoch_arc.load(Ordering::Acquire);
+                    if ep == 0 {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    if ep != local_epoch || cached_job.is_none() {
+                        if let Ok(g) = job_arc.lock() {
+                            if let Some(ref aj) = *g {
+                                cached_job = Some(aj.clone());
+                                local_epoch = aj.epoch;
+                                nonce = 0;
+                                en2_val = en2_arc.fetch_add(1, Ordering::Relaxed);
+                                let en2_hex =
+                                    format!("{:0width$x}", en2_val, width = aj.en2_size * 2);
+                                let en2_trim = &en2_hex[en2_hex.len() - aj.en2_size * 2..];
+                                if let Ok(h) = assemble_block_header(&aj.job, &aj.en1, en2_trim) {
+                                    header = h;
+                                }
+                            }
+                        }
+                    }
+                    let Some(ref aj) = cached_job else {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    };
+                    let en2_hex = format!("{:0width$x}", en2_val, width = aj.en2_size * 2);
+                    let en2_trim = en2_hex[en2_hex.len() - aj.en2_size * 2..].to_string();
+                    let mut res = ffi::OmniHashResult::default();
+                    let launch_batch = match algo {
+                        StratumAlgorithm::BitcoinSha256d => adaptive_btc_batch,
+                        StratumAlgorithm::LitecoinScrypt => 8_192u32,
+                    };
+                    let ok = match algo {
+                        StratumAlgorithm::BitcoinSha256d => {
+                            let target_be = ffi::difficulty_to_target_be(aj.diff);
+                            let mut work = ffi::build_work_from_header80(
+                                OMNI_ALGO_SHA256D,
+                                OMNI_CPU_AUTO,
+                                &header,
+                                nonce,
+                                launch_batch,
+                                target_be,
+                            );
+                            work.flags = OMNI_WORK_FAST_BENCH
+                                | OMNI_WORK_SKIP_LAST_HASH
+                                | OMNI_WORK_GPU_YIELD;
+                            let _guard = gpu_mtx.lock();
+                            unsafe { ffi::omnihash_execute_gpu_batch(&work, &mut res) }
+                        }
+                        StratumAlgorithm::LitecoinScrypt => {
+                            let target_be = ffi::scrypt_difficulty_to_target_be(aj.diff);
+                            let _guard = gpu_mtx.lock();
+                            unsafe {
+                                ffi::omnihash_execute_gpu_scrypt_batch(
+                                    header.as_ptr(),
+                                    nonce,
+                                    launch_batch,
+                                    target_be.as_ptr(),
+                                    32,
+                                    OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH,
+                                    &mut res,
+                                )
+                            }
+                        }
+                    };
+                    if ok && res.ok {
+                        if algo == StratumAlgorithm::BitcoinSha256d && res.elapsed_ns > 0 {
+                            let dt_s = (res.elapsed_ns as f64) / 1e9;
+                            let ratio = (0.018 / dt_s.max(1e-4)).clamp(0.75, 1.35);
+                            let raw_next = (adaptive_btc_batch as f64) * ratio;
+                            adaptive_btc_batch =
+                                ((raw_next as u32) / 32 * 32).clamp(1_048_576, 33_554_432);
+                        }
+                        tot_arc.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                        gpu_arc.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                        nonce_arc.store(nonce as u64, Ordering::Relaxed);
+                        if res.target_found {
+                            let nonce_be_hex = format!("{:08x}", res.winning_nonce);
+                            let _ = tx.send((
+                                aj.job.job_id.clone(),
+                                en2_trim,
+                                aj.job.ntime_hex.clone(),
+                                nonce_be_hex,
+                                aj.diff,
+                                aj.epoch,
+                            ));
+                            let (next_n, wrapped) = nonce.overflowing_add(
+                                res.hashes_completed.min(u32::MAX as u64).max(1) as u32,
+                            );
+                            nonce = next_n;
+                            if wrapped {
+                                en2_val = en2_arc.fetch_add(1, Ordering::Relaxed);
+                                let new_en2 =
+                                    format!("{:0width$x}", en2_val, width = aj.en2_size * 2);
+                                if let Ok(h) = assemble_block_header(
+                                    &aj.job,
+                                    &aj.en1,
+                                    &new_en2[new_en2.len() - aj.en2_size * 2..],
+                                ) {
+                                    header = h;
+                                }
+                            }
+                            continue;
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    let (next_n, wrapped) = nonce.overflowing_add(launch_batch);
+                    nonce = next_n;
+                    if wrapped {
+                        en2_val = en2_arc.fetch_add(1, Ordering::Relaxed);
+                        let new_en2 = format!("{:0width$x}", en2_val, width = aj.en2_size * 2);
+                        if let Ok(h) = assemble_block_header(
+                            &aj.job,
+                            &aj.en1,
+                            &new_en2[new_en2.len() - aj.en2_size * 2..],
+                        ) {
+                            header = h;
+                        }
+                    }
+                }
+            }));
+        }
+
+        if cfg.use_cpu {
+            let thr_count = cfg.cpu_threads.max(1);
+            let aff_off = cfg.cpu_affinity_offset;
+            for tid in 0..thr_count {
+                let job_arc = Arc::clone(&shared_job);
+                let epoch_arc = Arc::clone(&job_epoch);
+                let en2_arc = Arc::clone(&en2_counter);
+                let w_stop = Arc::clone(&workers_stop);
+                let g_stop = Arc::clone(&cfg.stop_flag);
+                let tot_arc = Arc::clone(&total_hashes);
+                let cpu_arc = Arc::clone(&cpu_hashes);
+                let nonce_arc = Arc::clone(&current_nonce_hint);
+                let tx = share_tx.clone();
+                let st_arc = Arc::clone(&cfg.state);
+                let algo = cfg.algo;
+                worker_handles.push(thread::spawn(move || {
+                    unsafe {
+                        ffi::omnihash_pin_current_thread((tid + aff_off) as u32);
+                    }
+                    let mut panics = 0u32;
+                    while !w_stop.load(Ordering::Relaxed)
+                        && !g_stop.load(Ordering::Acquire)
+                        && panics < 3
+                    {
+                        let r_pan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut local_epoch = 0u64;
+                            let mut cached_job: Option<ActiveStratumJob> = None;
+                            let mut nonce = (tid as u32).wrapping_mul(0x1000_0000);
+                            let mut en2_val = en2_arc.fetch_add(1, Ordering::Relaxed);
+                            let mut header = [0u8; 80];
+
+                            while !w_stop.load(Ordering::Relaxed) && !g_stop.load(Ordering::Acquire)
+                            {
+                                let ep = epoch_arc.load(Ordering::Acquire);
+                                if ep == 0 {
+                                    thread::sleep(Duration::from_millis(25));
+                                    continue;
+                                }
+                                if ep != local_epoch || cached_job.is_none() {
+                                    if let Ok(g) = job_arc.lock() {
+                                        if let Some(ref aj) = *g {
+                                            cached_job = Some(aj.clone());
+                                            local_epoch = aj.epoch;
+                                            nonce = (tid as u32).wrapping_mul(0x1000_0000);
+                                            en2_val = en2_arc.fetch_add(1, Ordering::Relaxed);
+                                            let en2_hex = format!(
+                                                "{:0width$x}",
+                                                en2_val,
+                                                width = aj.en2_size * 2
+                                            );
+                                            let en2_trim =
+                                                &en2_hex[en2_hex.len() - aj.en2_size * 2..];
+                                            if let Ok(h) =
+                                                assemble_block_header(&aj.job, &aj.en1, en2_trim)
+                                            {
+                                                header = h;
+                                            }
+                                        }
+                                    }
+                                }
+                                let Some(ref aj) = cached_job else {
+                                    thread::sleep(Duration::from_millis(25));
+                                    continue;
+                                };
+                                let en2_hex =
+                                    format!("{:0width$x}", en2_val, width = aj.en2_size * 2);
+                                let en2_trim =
+                                    en2_hex[en2_hex.len() - aj.en2_size * 2..].to_string();
+                                let mut res = ffi::OmniHashResult::default();
+                                match algo {
+                                    StratumAlgorithm::BitcoinSha256d => {
+                                        let target_be = ffi::difficulty_to_target_be(aj.diff);
+                                        let mut work = ffi::build_work_from_header80(
+                                            OMNI_ALGO_SHA256D,
+                                            OMNI_CPU_AUTO,
+                                            &header,
+                                            nonce,
+                                            2_000_000,
+                                            target_be,
+                                        );
+                                        work.flags =
+                                            OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH;
+                                        unsafe {
+                                            ffi::omnihash_execute_cpu_batch(&work, &mut res);
+                                        }
+                                    }
+                                    StratumAlgorithm::LitecoinScrypt => {
+                                        let target_be =
+                                            ffi::scrypt_difficulty_to_target_be(aj.diff);
+                                        unsafe {
+                                            ffi::omnihash_execute_cpu_scrypt_batch(
+                                                header.as_ptr(),
+                                                nonce,
+                                                1_024,
+                                                target_be.as_ptr(),
+                                                OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH,
+                                                &mut res,
+                                            );
+                                        }
+                                    }
+                                }
+                                if res.ok {
+                                    tot_arc.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                                    cpu_arc.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                                    if tid == 0 {
+                                        nonce_arc.store(nonce as u64, Ordering::Relaxed);
+                                    }
+                                    if res.target_found {
+                                        let nonce_be_hex = format!("{:08x}", res.winning_nonce);
+                                        let _ = tx.send((
+                                            aj.job.job_id.clone(),
+                                            en2_trim,
+                                            aj.job.ntime_hex.clone(),
+                                            nonce_be_hex,
+                                            aj.diff,
+                                            aj.epoch,
+                                        ));
+                                    }
+                                }
+                                let step = match algo {
+                                    StratumAlgorithm::BitcoinSha256d => 2_000_000u32,
+                                    StratumAlgorithm::LitecoinScrypt => 1_024u32,
+                                };
+                                let (next_n, wrapped) = nonce.overflowing_add(step);
+                                nonce = next_n;
+                                if wrapped {
+                                    en2_val = en2_arc.fetch_add(1, Ordering::Relaxed);
+                                    let new_en2 =
+                                        format!("{:0width$x}", en2_val, width = aj.en2_size * 2);
+                                    if let Ok(h) = assemble_block_header(
+                                        &aj.job,
+                                        &aj.en1,
+                                        &new_en2[new_en2.len() - aj.en2_size * 2..],
+                                    ) {
+                                        header = h;
+                                    }
+                                }
+                            }
+                        }));
+                        if r_pan.is_err() {
+                            panics += 1;
+                            push_stratum_event(
+                                &st_arc,
+                                "WARN",
+                                format!(
+                                    "{} CPU worker {} recovered after panic ({}/3)",
+                                    algo.name(),
+                                    tid,
+                                    panics
+                                ),
+                            );
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }));
+            }
+        }
+        drop(share_tx);
+
+        let mut reconnect_needed = false;
+        let mut last_ui_sync = Instant::now();
+        let mut last_mining_log = Instant::now();
+        let mut job_received_at = Instant::now();
+        let mut authorized_logged = false;
+
+        while !cfg.stop_flag.load(Ordering::Acquire) {
+            if cfg.max_duration_secs > 0
+                && session_start.elapsed().as_secs() >= cfg.max_duration_secs
+            {
+                break;
+            }
+
+            for _ in 0..8 {
+                match stream.try_read_line() {
+                    Ok(Some(trimmed)) if !trimmed.is_empty() => {
+                        if let Some((en1, en2_sz)) = parse_subscribe_response(&trimmed) {
+                            extranonce1 = en1;
+                            extranonce2_size = en2_sz.clamp(2, 8);
+                            if let Ok(mut g) = cfg.state.lock() {
+                                g.extranonce1 = extranonce1.clone();
+                            }
+                            push_stratum_event(
+                                &cfg.state,
+                                "INFO",
+                                format!(
+                                    "{} Stratum subscribed ({}:{}, en2={}B)",
+                                    cfg.algo.name(),
+                                    cfg.host,
+                                    cfg.port,
+                                    extranonce2_size
+                                ),
+                            );
+                        } else if let Some(id) = extract_json_id(&trimmed) {
+                            if id == 2 {
+                                let authorized = trimmed.contains("\"result\":true")
+                                    || trimmed.contains("\"result\": true");
+                                let rtt = conn_t0.elapsed().as_millis() as u64;
+                                if authorized {
+                                    if let Ok(mut g) = cfg.state.lock() {
+                                        g.connected = true;
+                                        g.status = "RUNNING".to_string();
+                                        g.latency_ms = Some(rtt);
+                                        g.reconnects = stats.reconnects;
+                                    }
+                                    if !authorized_logged {
+                                        authorized_logged = true;
+                                        push_stratum_event(
+                                            &cfg.state,
+                                            "INFO",
+                                            format!(
+                            "{}{} pool connection established & authorized ({} ms) | Workers: {}",
+                            if cfg.is_simulated { "[SIM_LOCAL] " } else { "" },
+                            cfg.algo.name(),
+                            rtt,
+                            backend_tag
+                        ),
+                                        );
+                                    }
+                                } else {
+                                    push_stratum_event(
+                                        &cfg.state,
+                                        "WARN",
+                                        format!(
+                                            "{} pool rejected worker authorization",
+                                            cfg.algo.name()
+                                        ),
+                                    );
+                                    workers_stop.store(true, Ordering::Release);
+                                    for h in worker_handles {
+                                        let _ = h.join();
+                                    }
+                                    return Err(format!(
+                                        "{} pool rejected worker authorization",
+                                        cfg.algo.name()
+                                    ));
+                                }
+                            } else if let Some((tag, share_diff)) = pending_submits.remove(&id) {
+                                if trimmed.contains("\"result\":true")
+                                    || trimmed.contains("\"result\": true")
+                                {
+                                    stats.shares_accepted += 1;
+                                    let est_blk = if cfg.network_diff_hint > 0.0 {
+                                        (share_diff / cfg.network_diff_hint) * cfg.block_reward_hint
+                                    } else {
+                                        0.0
+                                    };
+                                    if let Ok(mut g) = cfg.state.lock() {
+                                        g.shares_accepted = stats.shares_accepted as u64;
+                                        g.last_accepted_unix = Some(unix_secs_now());
+                                        g.estimated_coin_reward += est_blk;
+                                    }
+                                    push_stratum_event(
+                                        &cfg.state,
+                                        "ACCEPT",
+                                        format!(
+                                            "{} pool accepted share #{} ({})",
+                                            cfg.algo.name(),
+                                            stats.shares_accepted,
+                                            tag
+                                        ),
+                                    );
+                                } else {
+                                    let is_stale = trimmed.to_ascii_lowercase().contains("stale")
+                                        || trimmed.contains("[21,");
+                                    if is_stale {
+                                        if let Ok(mut g) = cfg.state.lock() {
+                                            g.shares_stale += 1;
+                                        }
+                                        push_stratum_event(
+                                            &cfg.state,
+                                            "STALE",
+                                            format!(
+                                                "{} pool marked share stale ({})",
+                                                cfg.algo.name(),
+                                                tag
+                                            ),
+                                        );
+                                    } else {
+                                        stats.shares_rejected += 1;
+                                        if let Ok(mut g) = cfg.state.lock() {
+                                            g.shares_rejected = stats.shares_rejected as u64;
+                                        }
+                                        push_stratum_event(
+                                            &cfg.state,
+                                            "REJECT",
+                                            format!(
+                                                "{} pool rejected share ({}): {}",
+                                                cfg.algo.name(),
+                                                tag,
+                                                trimmed
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Some(d) = parse_set_difficulty(&trimmed) {
+                            current_diff = d.max(1e-9);
+                            stats.last_difficulty = current_diff;
+                            if let Ok(mut g) = cfg.state.lock() {
+                                g.pool_difficulty = current_diff;
+                            }
+                            if let Ok(mut g) = shared_job.lock() {
+                                if let Some(ref mut aj) = *g {
+                                    aj.diff = current_diff;
+                                }
+                            }
+                        } else if let Some((en1, en2_sz)) = parse_set_extranonce(&trimmed) {
+                            extranonce1 = en1;
+                            extranonce2_size = en2_sz.clamp(2, 8);
+                            stats.extranonce_updates += 1;
+                            if let Ok(mut g) = cfg.state.lock() {
+                                g.extranonce1 = extranonce1.clone();
+                            }
+                        } else if trimmed.contains("\"client.reconnect\"") {
+                            push_stratum_event(
+                                &cfg.state,
+                                "INFO",
+                                format!("{} pool requested client.reconnect", cfg.algo.name()),
+                            );
+                            stats.reconnects += 1;
+                            reconnect_needed = true;
+                            break;
+                        } else if let Some(job) = parse_notify_line(&trimmed) {
+                            job_received_at = Instant::now();
+                            stats.jobs_received += 1;
+                            let new_ep = if job.clean_jobs {
+                                job_epoch.fetch_add(1, Ordering::AcqRel) + 1
+                            } else {
+                                let cur = job_epoch.load(Ordering::Acquire);
+                                if cur == 0 {
+                                    job_epoch.store(1, Ordering::Release);
+                                    1
+                                } else {
+                                    cur
+                                }
+                            };
+                            if let Ok(mut g) = shared_job.lock() {
+                                *g = Some(ActiveStratumJob {
+                                    job: job.clone(),
+                                    en1: extranonce1.clone(),
+                                    en2_size: extranonce2_size,
+                                    diff: current_diff,
+                                    epoch: new_ep,
+                                });
+                            }
+                            if let Ok(mut g) = cfg.state.lock() {
+                                g.current_job_id = job.job_id.clone();
+                                g.job_received_unix = unix_secs_now();
+                                g.pool_difficulty = current_diff;
+                            }
+                            push_stratum_event(
+                                &cfg.state,
+                                "INFO",
+                                format!(
+                                    "{} mining job received: {} (diff={:.4}, clean={})",
+                                    cfg.algo.name(),
+                                    job.job_id,
+                                    current_diff,
+                                    job.clean_jobs
+                                ),
+                            );
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        push_stratum_event(
+                            &cfg.state,
+                            "WARN",
+                            format!("{} pool disconnected: {}", cfg.algo.name(), e),
+                        );
+                        stats.reconnects += 1;
+                        reconnect_needed = true;
+                        if let Ok(mut g) = cfg.state.lock() {
+                            g.connected = false;
+                            g.status = "RECONNECTING".to_string();
+                            g.reconnects = stats.reconnects;
+                        }
+                        break;
+                    }
+                }
+            }
+            if reconnect_needed {
+                break;
+            }
+
+            while let Ok((job_id, en2, ntime, nonce_hex, share_diff, ep)) = share_rx.try_recv() {
+                if let Ok(mut g) = cfg.state.lock() {
+                    g.shares_found += 1;
+                }
+                if seen_shares.len() > 4096 {
+                    seen_shares.clear();
+                }
+                if !seen_shares.insert((
+                    job_id.clone(),
+                    en2.clone(),
+                    ntime.clone(),
+                    nonce_hex.clone(),
+                )) {
+                    if let Ok(mut g) = cfg.state.lock() {
+                        g.shares_stale += 1;
+                    }
+                    push_stratum_event(
+                        &cfg.state,
+                        "STALE",
+                        format!(
+                            "{} duplicate share suppressed (job={}, nonce=0x{})",
+                            cfg.algo.name(),
+                            job_id,
+                            nonce_hex
+                        ),
+                    );
+                    continue;
+                }
+                if max_job_age > 0 && job_received_at.elapsed().as_secs() > max_job_age {
+                    if let Ok(mut g) = cfg.state.lock() {
+                        g.shares_stale += 1;
+                    }
+                    push_stratum_event(
+                        &cfg.state,
+                        "STALE",
+                        format!(
+                            "{} expired job {} (> {}s); candidate skipped locally",
+                            cfg.algo.name(),
+                            job_id,
+                            max_job_age
+                        ),
+                    );
+                    continue;
+                }
+                push_stratum_event(
+                    &cfg.state,
+                    "SHARE",
+                    format!(
+                        "{} candidate share found (job={}, nonce=0x{})",
+                        cfg.algo.name(),
+                        job_id,
+                        nonce_hex
+                    ),
+                );
+                let cur_ep = job_epoch.load(Ordering::Acquire);
+                if ep + 1 < cur_ep {
+                    if let Ok(mut g) = cfg.state.lock() {
+                        g.shares_stale += 1;
+                    }
+                    push_stratum_event(
+                        &cfg.state,
+                        "STALE",
+                        format!(
+                            "{} candidate skipped locally (superseded by clean job)",
+                            cfg.algo.name()
+                        ),
+                    );
+                    continue;
+                }
+                let sid = next_submit_id;
+                next_submit_id += 1;
+                let sub = format_submit_json(sid, &cfg.user, &job_id, &en2, &ntime, &nonce_hex);
+                pending_submits.insert(sid, (format!("nonce 0x{}", nonce_hex), share_diff));
+                stats.shares_submitted += 1;
+                if let Err(e) = stream.write_line(&sub) {
+                    push_stratum_event(
+                        &cfg.state,
+                        "WARN",
+                        format!("{} share submit failed: {}", cfg.algo.name(), e),
+                    );
+                    stats.reconnects += 1;
+                    reconnect_needed = true;
+                    break;
+                }
+                if let Ok(mut g) = cfg.state.lock() {
+                    g.shares_submitted = stats.shares_submitted as u64;
+                }
+                push_stratum_event(
+                    &cfg.state,
+                    "SUBMIT",
+                    format!(
+                        "{} share submitted to {} (id={})",
+                        cfg.algo.name(),
+                        cfg.host,
+                        sid
+                    ),
+                );
+            }
+            if reconnect_needed {
+                break;
+            }
+
+            if last_ui_sync.elapsed() >= Duration::from_millis(250) {
+                let th = total_hashes.load(Ordering::Relaxed);
+                let ch = cpu_hashes.load(Ordering::Relaxed);
+                let gh = gpu_hashes.load(Ordering::Relaxed);
+                let now_ms = session_start.elapsed().as_millis() as u64;
+                rolling_total.push((now_ms, th, ch, gh));
+                while rolling_total.len() > 2 && now_ms.saturating_sub(rolling_total[0].0) > 5000 {
+                    rolling_total.remove(0);
+                }
+                let (tot_r, cpu_r, gpu_r) = if rolling_total.len() >= 2 {
+                    let (t0, h0, c0, g0) = rolling_total[0];
+                    let dt_s = (now_ms.saturating_sub(t0) as f64) / 1000.0;
+                    if dt_s >= 0.25 {
+                        (
+                            (th.saturating_sub(h0) as f64) / dt_s,
+                            (ch.saturating_sub(c0) as f64) / dt_s,
+                            (gh.saturating_sub(g0) as f64) / dt_s,
+                        )
+                    } else {
+                        let s = session_start.elapsed().as_secs_f64().max(1e-6);
+                        (
+                            (th.saturating_sub(prior_total) as f64) / s,
+                            (ch.saturating_sub(prior_cpu) as f64) / s,
+                            (gh.saturating_sub(prior_gpu) as f64) / s,
+                        )
+                    }
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let n_cur = current_nonce_hint.load(Ordering::Relaxed) as u32;
+                let span = if cfg.algo == StratumAlgorithm::BitcoinSha256d {
+                    16_777_216u32
+                } else {
+                    8_192u32
+                };
+                if let Ok(mut g) = cfg.state.lock() {
+                    g.hashes_computed = th;
+                    g.cpu_hashes_computed = ch;
+                    g.gpu_hashes_computed = gh;
+                    g.avg_hashrate_hs = (th.saturating_sub(prior_total) as f64)
+                        / session_start.elapsed().as_secs_f64().max(1e-6);
+                    g.live_hashrate_hs = tot_r;
+                    g.cpu_live_hashrate_hs = cpu_r;
+                    g.gpu_live_hashrate_hs = gpu_r;
+                    if tot_r > g.peak_hashrate_hs {
+                        g.peak_hashrate_hs = tot_r;
+                    }
+                    g.nonce_range = format!("0x{:08x}..0x{:08x}", n_cur, n_cur.wrapping_add(span));
+                }
+
+                // Thermal guard on GPU when active
+                if cfg.use_gpu && cfg.max_gpu_temp_c > 0.0 {
+                    let mut snap = ffi::OmniHashTelemetrySnapshot::default();
+                    unsafe {
+                        ffi::omnihash_get_telemetry(&mut snap);
+                    }
+                    if snap.gpu_telemetry_live && snap.gpu_temp_c >= cfg.max_gpu_temp_c {
+                        push_stratum_event(
+                            &cfg.state,
+                            "WARN",
+                            format!(
+                                "Thermal guardrail reached: GPU {:.1} C >= {:.1} C — stopping worker",
+                                snap.gpu_temp_c, cfg.max_gpu_temp_c
+                            ),
+                        );
+                        cfg.stop_flag.store(true, Ordering::Release);
+                    }
+                }
+
+                if last_mining_log.elapsed() >= Duration::from_secs(6) && tot_r > 0.0 {
+                    let unit_str = if tot_r >= 1e6 {
+                        format!("{:.2} MH/s", tot_r / 1e6)
+                    } else if tot_r >= 1e3 {
+                        format!("{:.2} kH/s", tot_r / 1e3)
+                    } else {
+                        format!("{:.2} H/s", tot_r)
+                    };
+                    push_stratum_event(
+                        &cfg.state,
+                        "MINING",
+                        format!(
+                            "{} local live rate: {} (hashes={})",
+                            cfg.algo.name(),
+                            unit_str,
+                            th
+                        ),
+                    );
+                    last_mining_log = Instant::now();
+                }
+                last_ui_sync = Instant::now();
+            }
+
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        workers_stop.store(true, Ordering::Release);
+        for h in worker_handles {
+            let _ = h.join();
+        }
+        if !reconnect_needed || cfg.stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    if let Ok(mut g) = cfg.state.lock() {
+        g.connected = false;
+        g.status = "STOPPED".to_string();
+        let th = total_hashes.load(Ordering::Relaxed);
+        g.hashes_computed = th;
+        g.cpu_hashes_computed = cpu_hashes.load(Ordering::Relaxed);
+        g.gpu_hashes_computed = gpu_hashes.load(Ordering::Relaxed);
+        let elapsed_s = session_start.elapsed().as_secs_f64();
+        if th > 0 && elapsed_s > 0.05 && g.live_hashrate_hs == 0.0 {
+            g.live_hashrate_hs = (th as f64) / elapsed_s;
+        }
+    }
+    push_stratum_event(
+        &cfg.state,
+        "STOP",
+        format!("{} worker shut down cleanly", cfg.algo.name()),
+    );
+    Ok(stats)
+}
+
+/// Spawns an isolated continuous localhost Stratum V1 simulator for `run-all --dry-run`.
+/// Validates every submitted SHA-256d/Scrypt candidate header before sending `result: true`.
+pub fn spawn_continuous_stratum_sim_server(
+    algo: StratumAlgorithm,
+    difficulty: f64,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(u16, thread::JoinHandle<()>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let _ = listener.set_nonblocking(true);
+
+    let handle = thread::spawn(move || {
+        let base_job = StratumJob {
+            job_id: if algo == StratumAlgorithm::BitcoinSha256d {
+                "dry_btc_job_1".to_string()
+            } else {
+                "dry_ltc_job_1".to_string()
+            },
+            prevhash_hex: "00".repeat(32),
+            coinb1_hex: "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff0403010000".to_string(),
+            coinb2_hex: "ffffffff0100f2052a010000001976a914000000000000000000000000000000000000000088ac00000000".to_string(),
+            merkle_branches: vec![],
+            version_hex: "20000000".to_string(),
+            nbits_hex: "1d00ffff".to_string(),
+            ntime_hex: "66000000".to_string(),
+            clean_jobs: true,
+        };
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            let (mut client, _) = match listener.accept() {
+                Ok(c) => c,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(30));
+                    continue;
+                }
+            };
+            let stop_c = Arc::clone(&stop_flag);
+            let job = base_job.clone();
+            thread::spawn(move || {
+                let _ = client.set_nonblocking(false);
+                let _ = client.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut reader = BufReader::new(match client.try_clone() {
+                    Ok(c) => c,
+                    Err(_) => return,
+                });
+                let mut line = String::new();
+                let en1 = "cafe1234";
+
+                while !stop_c.load(Ordering::Relaxed) {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let t = line.trim();
+                            let id = extract_json_id(t).unwrap_or(0);
+                            if t.contains("\"mining.subscribe\"") {
+                                let r = format!(
+                                    "{{\"id\":{},\"result\":[[[\"mining.set_difficulty\",\"s1\"],[\"mining.notify\",\"s2\"]],\"{}\",4],\"error\":null}}\n",
+                                    id, en1
+                                );
+                                let _ = client.write_all(r.as_bytes());
+                            } else if t.contains("\"mining.authorize\"") {
+                                let r =
+                                    format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id);
+                                let _ = client.write_all(r.as_bytes());
+                                let dm = format!(
+                                    "{{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[{}]}}\n",
+                                    difficulty
+                                );
+                                let _ = client.write_all(dm.as_bytes());
+                                let nm = format!(
+                                    "{{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"{}\",\"{}\",\"{}\",\"{}\",[],\"{}\",\"{}\",\"{}\",true]}}\n",
+                                    job.job_id,
+                                    job.prevhash_hex,
+                                    job.coinb1_hex,
+                                    job.coinb2_hex,
+                                    job.version_hex,
+                                    job.nbits_hex,
+                                    job.ntime_hex
+                                );
+                                let _ = client.write_all(nm.as_bytes());
+                            } else if t.contains("\"mining.submit\"") {
+                                let strs = extract_json_strings(t);
+                                let mut valid = false;
+                                if strs.len() >= 8 {
+                                    let en2 = &strs[strs.len() - 3];
+                                    let nonce_hex = &strs[strs.len() - 1];
+                                    if let (Ok(mut hdr), Ok(nb)) = (
+                                        assemble_block_header(&job, en1, en2),
+                                        ffi::hex_decode(nonce_hex),
+                                    ) {
+                                        if nb.len() == 4 {
+                                            let nonce_be =
+                                                u32::from_be_bytes([nb[0], nb[1], nb[2], nb[3]]);
+                                            hdr[76..80].copy_from_slice(&nonce_be.to_le_bytes());
+                                            let mut digest = [0u8; 32];
+                                            let tgt = match algo {
+                                                StratumAlgorithm::BitcoinSha256d => {
+                                                    digest = sha256d_bytes(&hdr);
+                                                    ffi::difficulty_to_target_be(difficulty)
+                                                }
+                                                StratumAlgorithm::LitecoinScrypt => {
+                                                    unsafe {
+                                                        ffi::omnihash_scrypt_ltc_header(
+                                                            hdr.as_ptr(),
+                                                            digest.as_mut_ptr(),
+                                                        );
+                                                    }
+                                                    ffi::scrypt_difficulty_to_target_be(difficulty)
+                                                }
+                                            };
+                                            let mut ok_tgt = true;
+                                            for w in 0..8 {
+                                                let hw = u32::from_be_bytes([
+                                                    digest[31 - w * 4],
+                                                    digest[30 - w * 4],
+                                                    digest[29 - w * 4],
+                                                    digest[28 - w * 4],
+                                                ]);
+                                                if hw < tgt[w] {
+                                                    ok_tgt = true;
+                                                    break;
+                                                }
+                                                if hw > tgt[w] {
+                                                    ok_tgt = false;
+                                                    break;
+                                                }
+                                            }
+                                            valid = ok_tgt;
+                                        }
+                                    }
+                                }
+                                let r = if valid {
+                                    format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id)
+                                } else {
+                                    format!(
+                                        "{{\"id\":{},\"result\":false,\"error\":[23,\"Low difficulty share\",null]}}\n",
+                                        id
+                                    )
+                                };
+                                let _ = client.write_all(r.as_bytes());
+                            }
+                        }
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    });
+
+    Ok((port, handle))
 }

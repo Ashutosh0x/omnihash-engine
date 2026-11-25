@@ -1,8 +1,8 @@
 <div align="center">
 
-# OmniHash-Engine (`v0.5.0`)
+# OmniHash-Engine (`v0.5.3`)
 
-**Real-Time Ratatui Intelligence TUI, Pure-`std` Crypto/RPC Core & C++20 / OpenCL / RandomX / CUDA Hardware Platform**
+**Persistent Multi-Algorithm Mining Engine, Real-Time Ratatui Intelligence TUI, Pure-`std` Platform Core & C++20 / OpenCL / RandomX / CUDA Hardware Engine**
 
 [![Rust](https://img.shields.io/badge/Rust-2021%20(Zero--Crate%20Core)-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Ratatui](https://img.shields.io/badge/Ratatui-0.30.2%20%2B%20Crossterm%200.29-00BCD4?style=for-the-badge&logo=rust&logoColor=white)](https://ratatui.rs/)
@@ -20,7 +20,7 @@
 ![Monero](https://img.shields.io/badge/Monero-XMR%20RandomX%20(19%2F19%20Consensus%20%2B%20Watch--Only%20RPC)-FF6600?style=flat-square&logo=monero&logoColor=white)
 ![Litecoin](https://img.shields.io/badge/Litecoin-LTC%20Scrypt--1024--1--1%20(Verified%20PoW)-345D9D?style=flat-square&logo=litecoin&logoColor=white)
 ![Ethereum](https://img.shields.io/badge/Ethereum-ETH%20Proof--of--Stake%20Beacon%20(0%20PoW)-627EEA?style=flat-square&logo=ethereum&logoColor=white)
-![Ergo](https://img.shields.io/badge/Ergo-ERG%20(Wallet%20Only%20%7C%204GB%20DAG%20Blocked)-000000?style=flat-square)
+![Ergo](https://img.shields.io/badge/Ergo-ERG%20(Wallet%20Only%20%7C%20Autolykos2%20Kernel%20Absent)-000000?style=flat-square)
 ![Ethereum Classic](https://img.shields.io/badge/Ethereum%20Classic-ETC%20(Wallet%20Only%20%7C%204GB%20DAG%20Blocked)-328332?style=flat-square&logo=ethereum&logoColor=white)
 
 </div>
@@ -29,10 +29,17 @@
 
 ## Overview
 
-**OmniHash-Engine (`v0.5.0`)** is a zero-fee (`0.00%` dev fee) systems monitoring, live cryptocurrency intelligence, consensus verification, Monero RandomX CPU mining, and non-custodial watch-only wallet platform. Its core cryptography, FFI bridge, wallet guardrails, and HTTPS/WebSocket adapters compile with **pure `std` Rust (`0` external crates under `--no-default-features`)**, optionally paired with an interactive **13-screen `Ratatui 0.30.2` + `Crossterm 0.29.0` Terminal UI** (`default = ["tui"]`) and backed by an **ABI-checked C++20 / OpenCL / optional CUDA / `tevador/RandomX` native engine**:
+**OmniHash-Engine (`v0.5.3`)** is a zero-fee (`0.00%` dev fee) unified persistent mining engine, systems monitor, live cryptocurrency intelligence platform, consensus verifier, and non-custodial watch-only wallet suite. Its core cryptography, FFI bridge, live pool/Stratum workers, platform governance/telemetry core, wallet guardrails, and HTTPS/WebSocket adapters compile with **pure `std` Rust (`0` external crates under `--no-default-features`)**, optionally paired with an interactive **13-screen `Ratatui 0.30.2` + `Crossterm 0.29.0` Terminal UI** (`default = ["tui"]`) and backed by an **ABI-checked C++20 / OpenCL / optional CUDA / `tevador/RandomX` native engine**:
 
-- **Real-Time Intelligence TUI & Unified Execution (`v0.5.0` — `tui`, `run-all [--tui]`):**
-  - **13 Interactive Screens:** `Overview`, `Hardware` (per-core `NtQuerySystemInformation` % & `CallNtPowerInformation` MHz, NVML GPU temp/clocks/power/throttle), `Market Intelligence` (live USD/INR via Kraken SChannel WebSocket v2 + CoinGecko + `open.er-api.com`), `Network Explorer` (BTC/XMR/LTC/ETC/ERG PoW + ETH Beacon PoS validators with explicit `0` PoW), `Mining Engine`, `Benchmarks`, `Cryptographic Verification` (`PASS`/`FAIL`/`SKIPPED`/`UNAVAILABLE`/`UNVERIFIED`), `Wallet Security`, `Profitability`, `Stress Testing` (explicit `[Y/N]` operator gate), `Network Diagnostics`, `Reports` (`JSON`/`CSV`/`MD` snapshot export), and `Settings`.
+- **Persistent Overnight Mining & Unified Supervisor (`v0.5.2`–`v0.5.3` — `run-all --continuous`, `stop`, `src/mining_engine.rs`):**
+  - Upgrades `omnihash-engine run-all` into a persistent multi-coin mining supervisor (`--continuous`, `--wallet-config <PATH>`, `--pool-config <PATH>`, `--threads auto|N`, `--memory-limit auto|PCT`, `--gpu auto|on|off`, `--monitor-interval <SECS>`) alongside `omnihash-engine stop` and native Win32/POSIX Ctrl+C signal handling.
+  - Enforces a single-instance PID lockfile (`omnihash_runall.lock`), self-contained executable SHA-256 integrity verification, autonomous per-coin worker restart loops with `catch_unwind` + exponential backoff, failover pool rotation (`--backup-btc-pool`, `--backup-xmr-pool`, `--backup-ltc-pool`, `config/pools.toml`), periodic non-blocking read-only wallet RPC / explorer reconciliation, and `omnihash_get_detailed_telemetry` ABI v2 (`process_rss_bytes`, `ram_avail_bytes`).
+  - Side-by-side multi-backend comparison via `omnihash-engine benchmark --compare-all` (C++ Scalar vs AVX2 8-Way vs SHA-NI x2 vs OpenCL GPU vs RandomX CPU) with differential reference verification against Pure Rust `SHA-256d` and `19/19` RandomX vectors.
+  - Enforces strict honesty boundaries: never fabricates pool credentials or payout addresses (`[LIVE MODE BLOCKED]` refuses unconfigured live runs), never claims pool ACKs before server response, separates **Local Live Mining**, **Benchmark Calibration**, **Pool-Reported**, and **Global Network** hashrates, separates unconfirmed pool work estimates from confirmed watch-only wallet RPC receipts, and persists `session_<id>.json`, `session_<id>.log`, and `daily_summary.json` under `reports/mining/`.
+- **Pure-`std` Platform Core (`v0.5.1` — `src/platform/`):**
+  - Zero-dependency extensible `MiningAlgorithm` trait + dynamic `Autolykos2Plugin` DAG/VRAM preflight (`algo_plugin.rs`), normalized secret rejection guard (`guard.rs`), Smart-PDU / calibrated wall power abstraction (`power.rs`), deterministic-guarded `WorkloadGovernor` (`governor.rs`, `governor-eval`), Stratum V2 6-byte LE framing + `PoolFailoverController` (`sv2_pool.rs`), multi-node `FleetRegistry` canary rollback (`fleet.rs`), cost-basis tax CSV ledger (`ledger.rs`, `export-ledger`), and local HTTP `/metrics` (OpenMetrics) + `/api/v1/status` + read-only `/mcp` JSON-RPC daemon (`server.rs`, `daemon`).
+- **Real-Time Intelligence TUI (`v0.5.0`–`v0.5.1` — `tui`, `run-all --tui`):**
+  - **13 Interactive Screens:** `Overview`, `Hardware` (per-core `NtQuerySystemInformation` % & `CallNtPowerInformation` MHz, NVML GPU temp/clocks/power/throttle), `Market Intelligence` (live USD/INR via Kraken SChannel WebSocket v2 + CoinGecko + `open.er-api.com`), `Network Explorer` (BTC/XMR/LTC/ETC/ERG PoW + ETH Beacon PoS validators with explicit `0` PoW), `Mining Engine` (plus `[F1]`–`[F6]` modals & live authorization/dry-run toggles), `Benchmarks`, `Cryptographic Verification` (`PASS`/`FAIL`/`SKIPPED`/`UNAVAILABLE`/`UNVERIFIED`), `Wallet Security`, `Profitability`, `Stress Testing` (explicit `[Y/N]` operator gate), `Network Diagnostics`, `Reports` (`JSON`/`CSV`/`MD` snapshot export), and `Settings`.
   - **Pure-`std` Network & Explorer Adapters (`src/adapters/`):** Zero-dependency RFC 8259 JSON parser (`json.rs`), RFC 6455 SChannel TLS WebSocket client (`ws_feed.rs`), TTL-cached market/FX/blockchain adapters (`market.rs`, `blockchain.rs`), and localhost TCP RPC port scanner (`node_rpc.rs`).
 - **Verified Proof-of-Work & Hash Backends:**
   - **Monero (`XMR`) Consensus `RandomX` (`v0.4.0`):** Real `tevador/RandomX` integration (BSD-3-Clause, `third_party/randomx/`) passing **`19/19` official test vectors** across Light Interpreter, x86_64 MASM JIT, Soft-AES, Commitment, and `2,080 MiB` Fast Mode dataset (`Fast == Light` verified). Features physical-core default pinning (`6P` on Ryzen 5 4600H), safe Fast->Light and LargePage->4KiB fallbacks, real CryptoNote JSON-RPC 2.0 Stratum (`login`/`job`/`submit`/`keepalived`), live `seed_hash` epoch switching, and isolated `--local-test` simulator.
@@ -59,7 +66,7 @@
 | <img src="assets/icons/ltc.svg" width="24" height="24" alt="LTC" /> | **Litecoin (`LTC`)** | `Scrypt-1024-1-1` (PoW) | **`16.20–16.23 kH/s`** GPU (`29.8 W`, `543 H/J`)<br>**`12.27–15.40 kH/s`** CPU `6T` · **`~30.1 kH/s`** Combined | **`~2.5 – 2.7 PH/s`**<br>*(Merge-mined w/ DOGE)* | `84,000,000 LTC` | `~77.8M LTC` *(~92.6%)* | **`~6.2M LTC`** *(Halving schedule)* | Non-competitive vs industrial Scrypt ASICs (`GH/s` class) |
 | <img src="assets/icons/eth.svg" width="24" height="24" alt="ETH" /> | **Ethereum (`ETH`)** | **Proof-of-Stake** *(PoW Retired Sept 2022)* | **Not Mineable** (`0 H/s` PoW — The Merge retired Ethash PoW) | **`0 H/s` PoW**<br>*(Validator Staking Only)* | **No Hard Cap** *(Staking + EIP-1559 burn)* | `~122.25M ETH` | **PoW Retired** *(Continuous validator issuance minus burn)* | CPU/GPU PoW permanently impossible post-Merge |
 | <img src="assets/icons/etc.svg" width="24" height="24" alt="ETC" /> | **Ethereum Classic (`ETC`)** | `Etchash` (GPU PoW) | **Blocked / Unimplemented** *(Free VRAM `3.54 GiB` < `~3.95 GiB` DAG)* | **`~175 – 180 TH/s`** | `210,700,000 ETC` | `~159.1M ETC` *(~75.5%)* | **`~51.6M ETC`** *(`5M20` `-20%` per 5M blks)* | DAG exceeds GTX 1650 Ti 4 GiB usable Windows VRAM |
-| <img src="assets/icons/erg.svg" width="24" height="24" alt="ERG" /> | **Ergo (`ERG`)** | `Autolykos2` (GPU PoW) | **Wallet-Only** *(`4 GiB` VRAM fits ~2.7 GB DAG; kernel not implemented)* | **`~540 – 610 GH/s`** | `97,739,924 ERG` | `~83.5M ERG` *(~85.5%)* | **`~14.2M ERG`** *(Extended emission to ~2057)* | Address codec verified; mining omitted until kernel added |
+| <img src="assets/icons/erg.svg" width="24" height="24" alt="ERG" /> | **Ergo (`ERG`)** | `Autolykos2` (GPU PoW) | **Wallet-Only / Unimplemented** *(No kernel; `~7+ GiB` 2026 dataset exceeds 4 GiB VRAM via `Autolykos2Plugin` preflight)* | **`~540 – 610 GH/s`** | `97,739,924 ERG` | `~83.5M ERG` *(~85.5%)* | **`~14.2M ERG`** *(Extended emission to ~2057)* | Address codec verified; mining omitted until kernel added |
 
 ---
 
@@ -122,7 +129,7 @@ Measured directly on `AMD Ryzen 5 4600H` (`AES-NI + AVX2 + x86_64 JIT`, Windows 
 | :--- | :--- | :--- |
 | **CMake `/W4` Native Build** | `cpu_engine.cpp`, `gpu_opencl.cpp`, `telemetry.cpp` (`omnihash_get_detailed_telemetry`), `net_tls.cpp`, **`randomx_engine.cpp`** | **PASS (`0` warnings on OmniHash files, `EXIT=0`)** |
 | **Rust `fmt` & Dual-Feature `clippy`** | `cargo fmt --all --check`, `cargo clippy --no-default-features --all-targets -- -D warnings`, `cargo clippy --all-targets -- -D warnings` | **PASS (`0` warnings across zero-crate core + TUI)** |
-| **Rust Unit + TUI + Integration Suites** | `cargo test --all` (`21` unit tests incl. Ratatui 13-screen `TestBackend` + keyboard/modal checks + `6` CLI integration tests) | **PASS (`21/21` unit + `6/6` integration)** |
+| **Rust Unit + TUI + Integration Suites (`v0.5.3`)** | `cargo test --all` (`34` unit tests incl. Ratatui 13-screen `TestBackend`, worker auto-restart, lockfile, wallet RPC recovery & `12s` sustained stability + `8` CLI integration tests) | **PASS (`34/34` unit + `8/8` integration)** |
 | **Monero RandomX Verify (`randomx verify`)** | `19/19` official `tevador/RandomX` vectors: Light Interp == Light JIT == Soft-AES == Fast 2080 MiB + Commitment | **PASS (`19/19` PASSED, `EXIT=0`)** |
 | **Crypto Multi-Algo Verify (`verify`)** | BTC Block #0 (5 backends), 32 random, `u32::MAX` wrap, `Blake2b`, `RFC 7914` Scrypt, LTC Block #0 | **PASS (`EXIT=0`, CPU == GPU Scrypt)** |
 | **Module 17 Wallet Suite (`wallet test`)** | BTC/LTC/XMR/ERG/ETC codecs, wrong-net/secret blocks, HTTP 401 Digest/Basic, Monero secret isolation | **PASS (`13/13` legacy + Monero proofs PASSED)** |
@@ -141,17 +148,20 @@ Measured directly on `AMD Ryzen 5 4600H` (`AES-NI + AVX2 + x86_64 JIT`, Windows 
 flowchart TB
     CLI["Rust CLI & TUI Entrypoint (src/main.rs | --no-default-features Zero-Crate Core or Default TUI)"]
 
-    subgraph TUI["Real-Time Intelligence TUI & Unified Execution (v0.5.0)"]
-        RUI["Ratatui 0.30.2 + Crossterm 0.29 13-Screen UI (src/tui/*)"]
+    subgraph TUI["Live Orchestrator, Intelligence TUI & Platform Core (v0.5.0 -> v0.5.1)"]
+        RUI["Ratatui 0.30.2 + Crossterm 0.29 13-Screen UI + F1-F6 Modals (src/tui/*)"]
         ORC["EngineCoordinator Multi-Thread Orchestrator (src/orchestrator.rs)"]
+        MNG["LiveMiningSupervisor, Auth & Session Persistence (src/mining_engine.rs)"]
+        DSH["Headless Work-Proof Dashboard + RawModeGuard (src/mining_dashboard.rs)"]
+        PLT["Pure-std Platform: Governor, Sv2Frame, Fleet, Power, Ledger, Daemon (src/platform/*)"]
         REP["JSON / CSV / Markdown Snapshot Exporter (src/reports_gen.rs)"]
         ADP["Pure-std Adapters: Kraken WS v2, CoinGecko, Blockchair, Beacon PoS, Node RPC (src/adapters/*)"]
     end
 
     subgraph Core["Rust Hashing, Pool, Wallet & Security Core (Pure std)"]
         MEP["MEP Governor, A/B Test & stress-max (src/mep.rs)"]
-        RXM["Monero RandomX Miner & CryptoNote Pool (src/randomx/*)"]
-        STR["BTC Stratum V1 Client & Local Sim (src/stratum.rs)"]
+        RXM["Monero RandomX Miner & Continuous CryptoNote Pool (src/randomx/*)"]
+        STR["BTC/LTC Continuous Stratum V1 + Adaptive GPU Steering + Local Sim (src/stratum.rs)"]
         ARB["Profitability & VRAM DAG Arbiter (src/arbiter.rs)"]
         WAL["Module 17 Wallet & Monero Read-Only Digest RPC (src/wallet.rs + monero_wallet.rs)"]
         CFG["Config & Secret Redaction (src/config.rs)"]
@@ -171,17 +181,26 @@ flowchart TB
         OCL["OpenCL 3.0: W16 LOP3 + clFlush Yield + Scrypt GPU (src/gpu_opencl.cpp)"]
         CUDA["Optional Native CUDA Kernel via nvcc (src/gpu_engine.cu)"]
         TEL["Per-Core NtQuery/CallNtPower, NVML Clocks/Throttle, OS TDP Est (src/telemetry.cpp)"]
-        TLS["WinHTTP HTTPS & SChannel TLS (src/net_tls.cpp)"]
+        TLS["WinHTTP HTTPS, SChannel TLS & WSAPoll Non-Blocking Socket Poll (src/net_tls.cpp)"]
     end
 
     CLI --> RUI
     CLI --> ORC
+    CLI --> DSH
+    CLI --> PLT
     RUI --> ORC
+    RUI --> MNG
+    ORC --> MNG
     ORC --> ADP
     ORC --> REP
     ORC --> MEP
     ORC --> RXM
     ORC --> WAL
+    MNG --> STR
+    MNG --> RXM
+    MNG --> WAL
+    DSH --> MNG
+    PLT --> MNG
     CLI --> MEP
     CLI --> RXM
     CLI --> STR
@@ -231,10 +250,22 @@ cargo build --release
 ## CLI Command Reference
 
 ```powershell
-# Interactive 13-Screen Intelligence TUI & Unified Orchestrator (v0.5.0)
+# Persistent Multi-Algorithm Mining & 13-Screen Intelligence TUI (v0.5.3)
 .\target\release\omnihash-engine.exe tui
-.\target\release\omnihash-engine.exe run-all          # Headless full-pipeline check + report export
-.\target\release\omnihash-engine.exe run-all --tui    # TUI with auto-started verification & calibration
+.\target\release\omnihash-engine.exe run-all --continuous --authorize --wallet-config config/wallets.toml --pool-config config/pools.toml
+.\target\release\omnihash-engine.exe run-all --tui --continuous --authorize
+.\target\release\omnihash-engine.exe run-all --dry-run --seconds 10 --monitor-interval 5  # Isolated BTC+XMR+LTC simulators
+.\target\release\omnihash-engine.exe run-all --no-mining             # Verification + calibration + readiness report only (0 mining)
+.\target\release\omnihash-engine.exe run-all --cpu-only --gpu off --threads auto --memory-limit 88 --authorize --btc-pool host:port --btc-user wallet.rig
+.\target\release\omnihash-engine.exe run-all --gpu-only --max-temp 80 --reports-dir reports/mining
+.\target\release\omnihash-engine.exe stop                            # Signal active persistent `run-all` / TUI session to stop cleanly
+.\target\release\omnihash-engine.exe benchmark --compare-all --seconds 5  # Scalar vs AVX2 vs SHA-NI vs OpenCL GPU vs RandomX CPU + parity check
+.\target\release\omnihash-engine.exe explain-mining                  # Plain-English PoW share/job/target/confirmation architecture guide
+
+# Pure-std Platform Operations: Daemon (/metrics /api/v1/status /mcp), Governor & Ledger (v0.5.1)
+.\target\release\omnihash-engine.exe daemon --port 9108              # Localhost HTTP OpenMetrics + read-only /mcp server
+.\target\release\omnihash-engine.exe governor-eval --kwh-cost 0.12   # Evaluate deterministic-guarded workload/curtailment decision
+.\target\release\omnihash-engine.exe export-ledger --out reports/mining/ledger.csv --kwh-cost 0.12
 
 # Consensus check: SHA-256d (5 backends), Blake2b-256, RFC 7914 Scrypt & Litecoin Block #0 (CPU+GPU)
 .\target\release\omnihash-engine.exe verify
@@ -281,6 +312,8 @@ cargo build --release
 
 | Report | Contents |
 | :--- | :--- |
+| [V053_OVERNIGHT_AND_BENCHMARK_REPORT.md](reports/V053_OVERNIGHT_AND_BENCHMARK_REPORT.md) | `v0.5.3` Persistent supervisor, single-instance lock, OS Ctrl+C/`stop`, `--compare-all` benchmark ledger, GPU yield fix & `34/34` + `8/8` verification |
+| [V051_LIVE_MINING_AND_PLATFORM_REPORT.md](reports/V051_LIVE_MINING_AND_PLATFORM_REPORT.md) | `v0.5.1` Unified `run-all` live mining orchestrator, work-proof dashboard, `WSAPoll` Stratum fix & `platform` core |
 | [V050_TUI_ARCHITECTURE_AND_VERIFICATION.md](reports/V050_TUI_ARCHITECTURE_AND_VERIFICATION.md) | `v0.5.0` 13-screen Ratatui TUI, per-core telemetry ABI, live Kraken WS/explorer checks & dual-feature isolation |
 | [RANDOMX_IMPLEMENTATION_REPORT.md](reports/RANDOMX_IMPLEMENTATION_REPORT.md) | `v0.4.0` C++20/C ABI bridge over `tevador/RandomX`, Fast/Light/JIT, scheduler & CryptoNote pool |
 | [RANDOMX_BENCHMARK_REPORT.md](reports/RANDOMX_BENCHMARK_REPORT.md) | `1T–12T` Fast vs Light scaling, JIT vs Interp, Soft-AES, XMR+BTC co-execution & profitability |

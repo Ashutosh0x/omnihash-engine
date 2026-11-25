@@ -3,9 +3,12 @@ mod arbiter;
 mod config;
 mod ffi;
 mod mep;
+mod mining_dashboard;
+mod mining_engine;
 mod monero_wallet;
 mod network;
 mod orchestrator;
+mod platform;
 mod randomx;
 mod reports_gen;
 mod stratum;
@@ -15,6 +18,8 @@ mod wallet;
 
 use config::OmniConfig;
 use std::env;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 
 struct HardwareGuard;
 impl Drop for HardwareGuard {
@@ -27,22 +32,38 @@ impl Drop for HardwareGuard {
 
 fn print_banner() {
     println!("==================================================================");
-    println!("  OmniHash-Engine v0.5.0 | Zero-Fee C++20 / OpenCL / RandomX / TUI");
-    println!("  Real-Time Intelligence, Verification, Wallet & Mining Platform  ");
+    println!("  OmniHash-Engine v0.5.3 | Zero-Fee C++20 / OpenCL / RandomX / TUI");
+    println!("  Unified Persistent Mining, Intelligence, Verification & Wallets");
     println!("==================================================================");
 }
 
 fn print_usage() {
     println!("Usage: omnihash-engine <command> [options]\n");
     println!("Commands:");
-    println!("  tui                   Launch full-screen real-time Ratatui Intelligence TUI (13 screens)");
-    println!("  run-all [--tui]       Orchestrate verify + RPC/pool checks + calibration + reports (interactive TUI or headless)");
+    println!("  tui                   Launch full-screen real-time Ratatui Intelligence & Live Mining TUI");
+    println!("  run-all [options]     Full verify -> RPC/pool check -> calibration -> continuous mining dashboard");
+    println!("                        [--tui] [--dry-run | --live] [--continuous] [--no-mining]");
+    println!("                        [--cpu-only | --gpu-only] [--gpu auto|on|off]");
+    println!("                        [--authorize] [--explain-mining] [--stop] [--seconds N] [--max-temp C]");
+    println!(
+        "                        [--threads auto|N] [--affinity OFFSET] [--memory-limit auto|PCT]"
+    );
+    println!("                        [--wallet-config PATH] [--pool-config PATH] [--monitor-interval SECS]");
+    println!("                        [--btc-pool H:P --btc-user U --backup-btc-pool H:P]");
+    println!("                        [--xmr-pool H:P --xmr-user U --backup-xmr-pool H:P]");
+    println!("                        [--ltc-pool H:P --ltc-user U --backup-ltc-pool H:P] [--tls]");
+    println!("                        [--api-port PORT] [--reports-dir DIR]");
+    println!("  stop                  Signal any active persistent `run-all` / TUI mining session to stop cleanly");
+    println!("  explain-mining        Print step-by-step protocol explanation (SHA-256d, RandomX, Scrypt, Share vs Block)");
+    println!("  daemon [--port 9108]  Run local OpenMetrics (/metrics), JSON status (/api/v1/status) & read-only MCP (/mcp) server");
+    println!("  governor-eval         Evaluate deterministic safety, tariff & workload governor decision (--kwh-cost USD)");
+    println!("  export-ledger         Export tax-ready CSV ledger separating confirmed receipts vs estimates (--csv PATH)");
     println!("  hardware (or info)    Inspect CPU ISA, RAM, NVML GPU, OpenCL, RAPL, & sensors");
     println!("  verify                Consensus & differential verification (SHA-256d 5-way + Blake2b + LTC Scrypt)");
     println!("  randomx               Monero RandomX CPU engine (hardware|verify|benchmark|pool|stop|status|profitability|wallet|earnings|payout-history)");
     println!("  monero dashboard      Unified Monero RandomX miner hardware, wallet RPC & earnings dashboard");
     println!("  benchmark             Reproducible benchmark with barrier sync, median/stddev/min/max & power attribution");
-    println!("                        [--seconds N] [--runs R] [--threads N] [--gpu] [--no-cpu]");
+    println!("                        [--compare-all] [--seconds N] [--runs R] [--threads auto|N] [--gpu] [--no-cpu]");
     println!("                        [--scalar|--avx2] [--local-size W] [--gpu-k K] [--gpu-batch N] [--adaptive]");
     println!("                        [--algo sha256d|blake2b|scratchpad|scrypt] [--gpu-power-limit W] [--kwh-cost USD] [--csv PATH]");
     println!("  ab-test               Interleaved A/B/A/B GPU work-group benchmark with 95% CI (default WG=32 vs WG=64)");
@@ -67,12 +88,16 @@ fn print_usage() {
 
 fn cmd_hardware(info: &ffi::OmniHashHardwareInfo) {
     let mut snap = ffi::OmniHashTelemetrySnapshot::default();
+    let mut det = ffi::OmniHashDetailedTelemetry::default();
     unsafe {
         ffi::omnihash_get_telemetry(&mut snap);
+        ffi::omnihash_get_detailed_telemetry(&mut det, ffi::OMNIHASH_TELEMETRY_ABI_VERSION);
     }
 
     let ram_tot_gb = (info.system_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-    let ram_free_gb = (info.system_ram_free_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    let ram_free_gb =
+        (det.ram_avail_bytes.max(info.system_ram_free_bytes) as f64) / (1024.0 * 1024.0 * 1024.0);
+    let rss_mb = (det.process_rss_bytes as f64) / (1024.0 * 1024.0);
 
     println!("[Host & Memory]");
     println!(
@@ -80,8 +105,8 @@ fn cmd_hardware(info: &ffi::OmniHashHardwareInfo) {
         ffi::cstr_to_string(&info.os_version)
     );
     println!(
-        "  System RAM         : {:.2} GiB Total / {:.2} GiB Available ({:.1}% in use)",
-        ram_tot_gb, ram_free_gb, snap.ram_used_pct
+        "  System RAM         : {:.2} GiB Total / {:.2} GiB Available ({:.1}% in use) | Process RSS: {:.1} MiB",
+        ram_tot_gb, ram_free_gb, snap.ram_used_pct, rss_mb
     );
 
     println!("\n[CPU Subsystem]");
@@ -98,10 +123,11 @@ fn cmd_hardware(info: &ffi::OmniHashHardwareInfo) {
         info.has_sha_ni, info.has_avx2, info.has_avx512f, info.has_armv8_crypto
     );
     println!(
-        "  Power Sensor       : RAPL={} | MSR-Write={} | Source={}",
+        "  Power & Temp Sensor: RAPL={} | MSR-Write={} | {} | [{}]",
         info.has_rapl,
         info.has_msr_write,
-        ffi::cstr_from_ptr(&snap.cpu_power_source)
+        ffi::cstr_from_ptr(&snap.cpu_power_source),
+        ffi::cstr_from_ptr(&det.cpu_sensor_status)
     );
     println!(
         "  Live Telemetry     : {} MHz (Max {} MHz) | Util {:.1}% | Est/Meas Power {:.2} W | Temp {}",
@@ -580,6 +606,297 @@ fn cmd_verify(info: &ffi::OmniHashHardwareInfo) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_stop() {
+    mining_engine::request_global_stop_all(true);
+    let lock_info = std::fs::read_to_string(mining_engine::RUNALL_LOCK_FILE)
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("pid="))
+                .map(|p| p.trim().to_string())
+        });
+    match lock_info {
+        Some(pid) => println!(
+            "[STOP] Shutdown signal written ({}) for active worker PID={}. Waiting workers will flush state & exit.",
+            mining_engine::RUNALL_STOP_FILE,
+            pid
+        ),
+        None => println!(
+            "[STOP] Global shutdown signal written ({}) and RandomX stop requested.",
+            mining_engine::RUNALL_STOP_FILE
+        ),
+    }
+}
+
+fn verify_sha256d_backend_parity(
+    cpu_mode: u32,
+    use_gpu: bool,
+    info: &ffi::OmniHashHardwareInfo,
+) -> String {
+    let genesis = ffi::genesis_block_header80();
+    let rust_digest = stratum::sha256d_bytes(&genesis);
+    let rust_hex = ffi::hex_encode_reversed(&rust_digest);
+    if use_gpu {
+        if !info.has_opencl_gpu {
+            return "SKIPPED (No GPU)".to_string();
+        }
+        let target_be = ffi::nbits_to_target_be(0x1d00_ffff);
+        let gpu_work = ffi::build_work_from_header80(
+            ffi::OMNI_ALGO_SHA256D,
+            ffi::OMNI_CPU_AUTO,
+            &genesis,
+            2_083_236_893 - 64,
+            128,
+            target_be,
+        );
+        let mut gpu_res = ffi::OmniHashResult::default();
+        let ok = unsafe { ffi::omnihash_execute_gpu_batch(&gpu_work, &mut gpu_res) };
+        if ok
+            && gpu_res.ok
+            && gpu_res.target_found
+            && ffi::hex_encode_reversed(&gpu_res.last_hash) == rust_hex
+        {
+            "PASS (Rust parity)".to_string()
+        } else {
+            "FAIL (GPU parity)".to_string()
+        }
+    } else {
+        let mut digest = [0u8; 32];
+        unsafe {
+            ffi::omnihash_sha256d_header_mode(genesis.as_ptr(), cpu_mode, digest.as_mut_ptr());
+        }
+        if ffi::hex_encode_reversed(&digest) == rust_hex {
+            "PASS (Rust parity)".to_string()
+        } else {
+            "FAIL (Digest mismatch)".to_string()
+        }
+    }
+}
+
+fn cmd_benchmark_compare_all(
+    info: &ffi::OmniHashHardwareInfo,
+    cfg: &OmniConfig,
+    seconds: u64,
+    threads: usize,
+    csv_path: Option<&str>,
+) {
+    let bench_secs = seconds.max(2);
+    println!("==========================================================================");
+    println!("  OmniHash v0.5.3 Unified Multi-Backend Benchmark & Parity Report");
+    println!(
+        "  Duration/backend: {}s | CPU Threads: {} | GPU OpenCL: {} | Cost: ${:.4}/kWh",
+        bench_secs,
+        threads,
+        ffi::cstr_to_string(&info.opencl_device_name),
+        cfg.electricity_usd_per_kwh
+    );
+    println!("==========================================================================\n");
+
+    struct CompareRow {
+        name: String,
+        rate_str: String,
+        elapsed_s: f64,
+        cpu_util_pct: f64,
+        gpu_util_pct: u32,
+        gpu_temp_c: f64,
+        vram_mib: u64,
+        ram_pct: f64,
+        rss_mib: f64,
+        watts: f64,
+        parity: String,
+    }
+
+    let mut rows: Vec<CompareRow> = Vec::new();
+    let specs = [
+        (
+            "C++ Scalar SHA-256d",
+            ffi::OMNI_CPU_FORCE_SCALAR,
+            true,
+            false,
+            true,
+        ),
+        (
+            "C++ AVX2 8-Way SHA-256d",
+            ffi::OMNI_CPU_FORCE_AVX2,
+            true,
+            false,
+            info.has_avx2,
+        ),
+        (
+            "C++ SHA-NI x2 SHA-256d",
+            ffi::OMNI_CPU_FORCE_SHANI,
+            true,
+            false,
+            info.has_sha_ni,
+        ),
+        (
+            "OpenCL GPU SHA-256d",
+            ffi::OMNI_CPU_AUTO,
+            false,
+            true,
+            info.has_opencl_gpu,
+        ),
+    ];
+
+    for (idx, &(label, cpu_mode, use_cpu, use_gpu, supported)) in specs.iter().enumerate() {
+        if !supported {
+            rows.push(CompareRow {
+                name: label.to_string(),
+                rate_str: "UNAVAILABLE".to_string(),
+                elapsed_s: 0.0,
+                cpu_util_pct: 0.0,
+                gpu_util_pct: 0,
+                gpu_temp_c: 0.0,
+                vram_mib: 0,
+                ram_pct: 0.0,
+                rss_mib: 0.0,
+                watts: 0.0,
+                parity: "SKIPPED (ISA/Device absent)".to_string(),
+            });
+            continue;
+        }
+        println!(
+            "[{}/5] Running {} ({}s sustained)...",
+            idx + 1,
+            label,
+            bench_secs
+        );
+        let parity = verify_sha256d_backend_parity(cpu_mode, use_gpu, info);
+        let s = mep::run_timed_workload_opts(
+            label,
+            ffi::OMNI_ALGO_SHA256D,
+            cpu_mode,
+            if use_cpu { threads } else { 0 },
+            use_gpu,
+            32,
+            1,
+            0,
+            bench_secs * 1000,
+            1000,
+            cfg.max_gpu_temp_c,
+            cfg.electricity_usd_per_kwh,
+            false,
+            false,
+        );
+        let mut tel = ffi::OmniHashTelemetrySnapshot::default();
+        let mut det = ffi::OmniHashDetailedTelemetry::default();
+        unsafe {
+            ffi::omnihash_get_telemetry(&mut tel);
+            ffi::omnihash_get_detailed_telemetry(&mut det, ffi::OMNIHASH_TELEMETRY_ABI_VERSION);
+        }
+        if let Some(p) = csv_path {
+            let _ = mep::append_csv_row(p, idx + 1, &s);
+        }
+        rows.push(CompareRow {
+            name: label.to_string(),
+            rate_str: format!("{:.2} MH/s", s.hashrate_hs / 1e6),
+            elapsed_s: s.elapsed_s,
+            cpu_util_pct: tel.cpu_util_pct,
+            gpu_util_pct: if use_gpu { tel.gpu_util_pct } else { 0 },
+            gpu_temp_c: tel.gpu_temp_c,
+            vram_mib: tel.gpu_vram_used_bytes / (1024 * 1024),
+            ram_pct: tel.ram_used_pct,
+            rss_mib: (det.process_rss_bytes as f64) / (1024.0 * 1024.0),
+            watts: s.total_watts,
+            parity,
+        });
+    }
+
+    println!(
+        "[5/5] Running RandomX v1 CPU (rx/0, {}s sustained)...",
+        bench_secs
+    );
+    let rx_parity = match randomx::engine::verify_reference_vectors(false) {
+        Ok(rep) => format!(
+            "PASS ({}/{} vectors)",
+            rep.passed_vectors, rep.total_vectors
+        ),
+        Err(e) => format!("FAIL ({})", e),
+    };
+    let rx_cfg = randomx::config::RandomXConfig {
+        threads: threads.min(info.cpu_physical_cores.max(1) as usize),
+        mem_mode: randomx::config::RandomXMemoryMode::Auto,
+        max_cpu_temp_c: 90.0,
+        max_ram_used_pct: 90.0,
+        batch_nonces: 64,
+        ..Default::default()
+    };
+    let rx_t0 = std::time::Instant::now();
+    match randomx::miner::run_benchmark_with_quiet(info, &rx_cfg, bench_secs, 1, None, true) {
+        Ok(rx) => {
+            let mut tel = ffi::OmniHashTelemetrySnapshot::default();
+            let mut det = ffi::OmniHashDetailedTelemetry::default();
+            unsafe {
+                ffi::omnihash_get_telemetry(&mut tel);
+                ffi::omnihash_get_detailed_telemetry(&mut det, ffi::OMNIHASH_TELEMETRY_ABI_VERSION);
+            }
+            rows.push(CompareRow {
+                name: format!("RandomX CPU ({})", rx.actual_mem_mode),
+                rate_str: format!("{:.2} H/s", rx.mean_hs),
+                elapsed_s: rx_t0.elapsed().as_secs_f64(),
+                cpu_util_pct: tel.cpu_util_pct,
+                gpu_util_pct: 0,
+                gpu_temp_c: tel.gpu_temp_c,
+                vram_mib: 0,
+                ram_pct: rx.ram_used_pct,
+                rss_mib: (det.process_rss_bytes as f64) / (1024.0 * 1024.0),
+                watts: rx.avg_cpu_watts,
+                parity: rx_parity,
+            });
+        }
+        Err(e) => {
+            rows.push(CompareRow {
+                name: "RandomX CPU (rx/0)".to_string(),
+                rate_str: "ERROR".to_string(),
+                elapsed_s: rx_t0.elapsed().as_secs_f64(),
+                cpu_util_pct: 0.0,
+                gpu_util_pct: 0,
+                gpu_temp_c: 0.0,
+                vram_mib: 0,
+                ram_pct: 0.0,
+                rss_mib: 0.0,
+                watts: 0.0,
+                parity: format!("FAIL ({})", e),
+            });
+        }
+    }
+
+    println!("\n==================== Side-by-Side Benchmark Ledger =====================");
+    println!(
+        "{:<26} | {:>12} | {:>5} | {:>5} | {:>4} | {:>5} | {:>6} | {:>6} | {:>6} | Reference Verification",
+        "Backend",
+        "Throughput",
+        "Time",
+        "CPU%",
+        "GPU%",
+        "GTemp",
+        "VRAM",
+        "RSS",
+        "Power"
+    );
+    println!("{}", "-".repeat(108));
+    for r in &rows {
+        println!(
+            "{:<26} | {:>12} | {:>4.1}s | {:>4.0}% | {:>3}% | {:>4.1}C | {:>4}MB | {:>4.0}MB | {:>5.1}W | {}",
+            r.name,
+            r.rate_str,
+            r.elapsed_s,
+            r.cpu_util_pct,
+            r.gpu_util_pct,
+            r.gpu_temp_c,
+            r.vram_mib,
+            r.rss_mib,
+            r.watts,
+            r.parity
+        );
+    }
+    println!(
+        "Note: Benchmark calibration figures measure raw hardware throughput only ({:.1}% OS RAM); never reported as live pool earnings.",
+        rows.last().map(|r| r.ram_pct).unwrap_or(0.0)
+    );
+    println!("==========================================================================");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_benchmark(
     info: &ffi::OmniHashHardwareInfo,
@@ -773,28 +1090,236 @@ fn cmd_test_all(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig) -> Result<()
     Ok(())
 }
 
-fn launch_tui_mode(info: ffi::OmniHashHardwareInfo, cfg: OmniConfig, auto_run_all: bool) {
+fn launch_tui_mode(
+    info: ffi::OmniHashHardwareInfo,
+    cfg: OmniConfig,
+    auto_run_all: bool,
+    auto_dry_run: bool,
+    auto_live_authorize: bool,
+) {
     #[cfg(feature = "tui")]
     {
-        if let Err(e) = tui::run_tui(info, cfg, auto_run_all) {
+        if let Err(e) =
+            tui::run_tui_with_opts(info, cfg, auto_run_all, auto_dry_run, auto_live_authorize)
+        {
             eprintln!("[TUI ERROR] {}", e);
             std::process::exit(1);
         }
     }
     #[cfg(not(feature = "tui"))]
     {
-        let _ = (info, cfg, auto_run_all);
+        let _ = (info, cfg, auto_run_all, auto_dry_run, auto_live_authorize);
         eprintln!("[ERROR] This binary was compiled with `--no-default-features` (TUI disabled). Rebuild with default features to run TUI.");
         std::process::exit(1);
     }
 }
 
-fn run_all_headless(info: ffi::OmniHashHardwareInfo, cfg: OmniConfig) {
-    println!("[UNIFIED ORCHESTRATOR] Launching headless `run-all` pipeline...");
-    let coord = orchestrator::EngineCoordinator::start(info, cfg, true);
+fn parse_run_all_flags(args: &[String]) -> (mining_engine::RunAllOptions, Option<u16>) {
+    let mut opts = mining_engine::RunAllOptions::default();
+    let mut api_port: Option<u16> = None;
+    let mut use_tls = false;
+    let mut btc_hp: Option<String> = None;
+    let mut btc_u: Option<String> = None;
+    let mut xmr_hp: Option<String> = None;
+    let mut xmr_u: Option<String> = None;
+    let mut ltc_hp: Option<String> = None;
+    let mut ltc_u: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tui" => opts.tui = true,
+            "--dry-run" => opts.dry_run = true,
+            "--live" => opts.live_mode = true,
+            "--continuous" => opts.continuous = true,
+            "--no-mining" => opts.device_mode = mining_engine::MiningDeviceMode::NoMining,
+            "--cpu-only" => opts.device_mode = mining_engine::MiningDeviceMode::CpuOnly,
+            "--gpu-only" => opts.device_mode = mining_engine::MiningDeviceMode::GpuOnly,
+            "--gpu" if i + 1 < args.len() => {
+                opts.gpu_mode_override = match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+                i += 1;
+            }
+            "--authorize" => opts.authorize_live = true,
+            "--explain-mining" => opts.explain_mining = true,
+            "--stop" => opts.stop_remote = true,
+            "--monitor" => opts.keep_monitoring_if_unconfigured = true,
+            "--tls" => use_tls = true,
+            "--seconds" | "--max-seconds" if i + 1 < args.len() => {
+                opts.max_seconds = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--max-temp" if i + 1 < args.len() => {
+                opts.max_gpu_temp_c = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--max-ram-pct" | "--memory-limit" if i + 1 < args.len() => {
+                if !args[i + 1].eq_ignore_ascii_case("auto") {
+                    opts.max_ram_pct = args[i + 1].parse().ok();
+                } else {
+                    opts.max_ram_pct = None;
+                }
+                i += 1;
+            }
+            "--threads" if i + 1 < args.len() => {
+                if !args[i + 1].eq_ignore_ascii_case("auto") {
+                    opts.cpu_threads_override = args[i + 1].parse().ok();
+                } else {
+                    opts.cpu_threads_override = None;
+                }
+                i += 1;
+            }
+            "--wallet-config" if i + 1 < args.len() => {
+                opts.wallet_config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--pool-config" if i + 1 < args.len() => {
+                opts.pool_config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--monitor-interval" if i + 1 < args.len() => {
+                opts.monitor_interval_secs = args[i + 1].parse().unwrap_or(10).max(1);
+                i += 1;
+            }
+            "--affinity" if i + 1 < args.len() => {
+                opts.cpu_affinity_offset = args[i + 1].parse().unwrap_or(0);
+                i += 1;
+            }
+            "--reports-dir" if i + 1 < args.len() => {
+                opts.reports_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "--api-port" if i + 1 < args.len() => {
+                api_port = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--btc-pool" if i + 1 < args.len() => {
+                btc_hp = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--btc-user" if i + 1 < args.len() => {
+                btc_u = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--backup-btc-pool" if i + 1 < args.len() => {
+                opts.backup_btc_pool = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--xmr-pool" if i + 1 < args.len() => {
+                xmr_hp = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--xmr-user" if i + 1 < args.len() => {
+                xmr_u = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--backup-xmr-pool" if i + 1 < args.len() => {
+                opts.backup_xmr_pool = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--ltc-pool" if i + 1 < args.len() => {
+                ltc_hp = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--ltc-user" if i + 1 < args.len() => {
+                ltc_u = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--backup-ltc-pool" if i + 1 < args.len() => {
+                opts.backup_ltc_pool = Some(args[i + 1].clone());
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let (Some(hp), Some(u)) = (btc_hp, btc_u) {
+        opts.btc_override = Some(mining_engine::PoolEndpointOverride {
+            host_port: hp,
+            user: u,
+            pass: "x".to_string(),
+            use_tls,
+        });
+    }
+    if let (Some(hp), Some(u)) = (xmr_hp, xmr_u) {
+        opts.xmr_override = Some(mining_engine::PoolEndpointOverride {
+            host_port: hp,
+            user: u,
+            pass: "x".to_string(),
+            use_tls,
+        });
+    }
+    if let (Some(hp), Some(u)) = (ltc_hp, ltc_u) {
+        opts.ltc_override = Some(mining_engine::PoolEndpointOverride {
+            host_port: hp,
+            user: u,
+            pass: "x".to_string(),
+            use_tls,
+        });
+    }
+    (opts, api_port)
+}
+
+fn run_all_headless(
+    info: ffi::OmniHashHardwareInfo,
+    cfg: OmniConfig,
+    opts: mining_engine::RunAllOptions,
+    api_port: Option<u16>,
+) {
+    if opts.stop_remote {
+        cmd_stop();
+        return;
+    }
+
+    if let Err(e) = mining_engine::validate_explicit_config_files(&opts) {
+        eprintln!("[CONFIG ERROR] {}", e);
+        std::process::exit(1);
+    }
+
+    if opts.explain_mining {
+        for line in mining_engine::mining_explanation_lines() {
+            println!("{}", line);
+        }
+        if !opts.dry_run
+            && !opts.authorize_live
+            && opts.btc_override.is_none()
+            && opts.xmr_override.is_none()
+            && opts.ltc_override.is_none()
+        {
+            return;
+        }
+        println!();
+    }
+
+    if opts.live_mode && opts.dry_run {
+        eprintln!("[CONFLICT] `--live` and `--dry-run` are mutually exclusive; select one mode.");
+        std::process::exit(1);
+    }
+
+    mining_engine::clear_global_stop_all();
+    println!(
+        "[UNIFIED ORCHESTRATOR] Launching v0.5.3 `run-all` persistent mining & verification pipeline [Mode={}]...",
+        if opts.dry_run {
+            "DRY-RUN"
+        } else if opts.device_mode == mining_engine::MiningDeviceMode::NoMining {
+            "NO-MINING"
+        } else if opts.continuous {
+            "LIVE-CONTINUOUS"
+        } else if opts.live_mode {
+            "LIVE"
+        } else {
+            "AUTO-SAFE"
+        }
+    );
+    let coord = orchestrator::EngineCoordinator::start(info, cfg.clone(), true);
     let mut last_stage = String::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    loop {
+
+    let preflight_snap = loop {
         let snap = coord.get_snapshot();
         if snap.run_all_stage != last_stage {
             println!("  [STAGE] {}", snap.run_all_stage);
@@ -863,18 +1388,330 @@ fn run_all_headless(info: ffi::OmniHashHardwareInfo, cfg: OmniConfig) {
                 println!("    [{}] {} ({})", v.status.label(), v.name, v.detail);
             }
             println!(
+                "  [CALIBRATION BASELINE ONLY] BTC={:.2} MH/s | XMR={:.2} H/s (Never reported as live pool mining)",
+                snap.btc_measured_mhs, snap.xmr_measured_hs
+            );
+            println!(
                 "  [RESULT] BTC={:.2} MH/s | XMR={:.2} H/s | Final={}",
                 snap.btc_measured_mhs, snap.xmr_measured_hs, snap.run_all_stage
             );
-            break;
+            break snap;
         }
         if std::time::Instant::now() >= deadline {
             coord.send(orchestrator::EngineCommand::CancelActive);
-            eprintln!("[TIMEOUT] Headless `run-all` reached 90s timeout.");
+            eprintln!("[TIMEOUT] Headless `run-all` calibration stage timed out.");
             std::process::exit(1);
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+
+    if preflight_snap
+        .verifications
+        .iter()
+        .any(|v| v.status == adapters::CheckStatus::Fail)
+    {
+        eprintln!("[SECURITY / VERIFY BLOCK] Cryptographic or security verification failed; refusing to mine.");
+        std::process::exit(1);
     }
+
+    println!("\n[STAGE 6/7] Validating Mining Configurations & Permissions...");
+    let bin_sha = match mining_engine::verify_runtime_binary_integrity() {
+        Ok(h) => {
+            println!(
+                "  [SECURITY] Self-contained binary SHA-256 verified: {}..",
+                &h[..16.min(h.len())]
+            );
+            let _ = h;
+            true
+        }
+        Err(e) => {
+            eprintln!("[SECURITY BLOCK] {}", e);
+            std::process::exit(1);
+        }
+    };
+    let _ = bin_sha;
+    let effective_wallet_ov = if opts.wallet_config_path.is_some() {
+        adapters::node_rpc::collect_wallet_rpc_overview_with_config(
+            !opts.dry_run && opts.device_mode != mining_engine::MiningDeviceMode::NoMining,
+            opts.wallet_config_path.as_deref(),
+        )
+    } else {
+        preflight_snap.wallet_overview.clone()
+    };
+    let (targets, mut workers) = mining_engine::discover_mining_targets(&info, &cfg, &opts);
+    mining_engine::sync_wallet_confirmations(&mut workers, &effective_wallet_ov);
+
+    if targets.is_empty() || opts.device_mode == mining_engine::MiningDeviceMode::NoMining {
+        if (opts.live_mode || opts.continuous)
+            && targets.is_empty()
+            && !opts.dry_run
+            && opts.device_mode != mining_engine::MiningDeviceMode::NoMining
+        {
+            eprintln!(
+                "[LIVE MODE BLOCKED] Live / Continuous mode selected, but zero reachable mining pools + valid payout addresses are configured.\n  Provide `--pool-config <PATH> --wallet-config <PATH>`, `config/pools.toml` + `config/wallets.toml`, or `--btc-pool H:P --btc-user <ADDR>`."
+            );
+            std::process::exit(1);
+        }
+        let mut ready_snap = preflight_snap.mining.clone();
+        ready_snap.mining_mode = opts.device_mode;
+        ready_snap.benchmark_btc_hs = preflight_snap.btc_measured_mhs * 1e6;
+        ready_snap.benchmark_xmr_hs = preflight_snap.xmr_measured_hs;
+        ready_snap.benchmark_ltc_hs = preflight_snap.ltc_measured_khs * 1e3;
+        ready_snap.workers = workers;
+        ready_snap.session_status = if opts.device_mode == mining_engine::MiningDeviceMode::NoMining
+        {
+            "NO MINING (--no-mining monitoring summary)".to_string()
+        } else {
+            "IDLE — NO CONFIGURED LIVE POOLS".to_string()
+        };
+        let dash = mining_dashboard::render_headless_dashboard_string(
+            &ready_snap,
+            &preflight_snap,
+            mining_dashboard::HeadlessPane::Operations,
+        );
+        println!("\n{}", dash);
+        return;
+    }
+
+    // Explicit operator consent before any real live pool share submission
+    let authorized = if opts.dry_run {
+        println!("[DRY-RUN] Isolated local Stratum/CryptoNote simulators selected (0 live pool packets).");
+        false
+    } else if opts.authorize_live {
+        println!("[AUTH] Explicit live pool mining authorization granted via --authorize.");
+        true
+    } else if std::io::stdin().is_terminal() {
+        println!("[AUTHORIZATION REQUIRED] Validated configured pool targets:");
+        for t in &targets {
+            println!(
+                "  -> {} | {}:{} (TLS={}) | Worker={} | CPU={} GPU={}",
+                t.coin.ticker(),
+                t.host,
+                t.port,
+                t.use_tls,
+                t.masked_user,
+                t.use_cpu,
+                t.use_gpu
+            );
+        }
+        print!("Authorize starting LIVE pool mining session? [y/N]: ");
+        let _ = std::io::stdout().flush();
+        let mut ans = String::new();
+        let _ = std::io::stdin().read_line(&mut ans);
+        matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    } else {
+        eprintln!(
+            "[AUTH REQUIRED] Live pools configured, but non-interactive terminal cannot confirm without `--authorize` or `--dry-run`."
+        );
+        false
+    };
+
+    if !opts.dry_run && !authorized {
+        println!("[READ-ONLY] Live mining declined. Showing readiness dashboard without starting workers.");
+        let mut decl_snap = preflight_snap.mining.clone();
+        decl_snap.workers = workers;
+        decl_snap.session_status = "READ-ONLY (AUTHORIZATION DECLINED)".to_string();
+        println!(
+            "\n{}",
+            mining_dashboard::render_headless_dashboard_string(
+                &decl_snap,
+                &preflight_snap,
+                mining_dashboard::HeadlessPane::Operations
+            )
+        );
+        return;
+    }
+
+    println!("\n[STAGE 7/7] Starting Configured Mining Workers & Live Proof Dashboard...");
+    let benches = (
+        preflight_snap.btc_measured_mhs * 1e6,
+        preflight_snap.xmr_measured_hs,
+        preflight_snap.ltc_measured_khs * 1e3,
+    );
+    let mut sup = match mining_engine::LiveMiningSupervisor::start(
+        &info,
+        &cfg,
+        &opts,
+        targets,
+        workers,
+        mining_engine::LiveMiningLaunchCtx {
+            benchmarks: benches,
+            net_metrics: preflight_snap.networks.clone(),
+            wallet_ov: effective_wallet_ov,
+            authorized,
+        },
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[MINING ERROR] {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let mut api_daemon = if let Some(port) = api_port {
+        let tok = std::env::var("OMNIHASH_API_TOKEN").ok();
+        match platform::server::LocalApiDaemon::spawn(
+            port,
+            tok,
+            Some(std::sync::Arc::clone(&sup.snapshot)),
+        ) {
+            Ok(d) => {
+                println!(
+                    "[API DAEMON] Serving OpenMetrics `/metrics`, `/api/v1/status` & read-only `/mcp` on http://127.0.0.1:{}",
+                    d.port
+                );
+                Some(d)
+            }
+            Err(e) => {
+                eprintln!("[API WARNING] {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let get_sys = || coord.get_snapshot();
+    mining_dashboard::run_headless_live_monitor_loop_interval(
+        &mut sup,
+        &get_sys,
+        std::io::stdout().is_terminal() && opts.max_seconds.is_none(),
+        opts.monitor_interval_secs,
+    );
+
+    if let Some(ref mut d) = api_daemon {
+        d.stop();
+    }
+}
+
+fn cmd_daemon(args: &[String]) {
+    let mut port = 9108u16;
+    let mut tok_env = Some("OMNIHASH_API_TOKEN".to_string());
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(9108);
+                i += 1;
+            }
+            "--token-env" if i + 1 < args.len() => {
+                tok_env = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--no-auth" => tok_env = None,
+            _ => {}
+        }
+        i += 1;
+    }
+    let token = tok_env.and_then(|k| std::env::var(k).ok());
+    let mut d = match platform::server::LocalApiDaemon::spawn(port, token.clone(), None) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("[DAEMON ERROR] {}", e);
+            std::process::exit(1);
+        }
+    };
+    println!(
+        "[DAEMON] Listening on http://127.0.0.1:{} (Auth={}) -> GET /health, GET /metrics, GET /api/v1/status, POST /mcp",
+        d.port,
+        if token.is_some() { "Bearer Token" } else { "Loopback Open" }
+    );
+    println!(
+        "[DAEMON] Run `omnihash-engine run-all --stop` in another terminal or Ctrl+C to exit."
+    );
+    mining_engine::clear_global_stop_all();
+    while !mining_engine::check_global_stop_requested() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    d.stop();
+    println!("[DAEMON] Shutdown complete.");
+}
+
+fn cmd_governor_eval(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig, args: &[String]) {
+    let mut kwh = cfg.electricity_usd_per_kwh;
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--kwh-cost" && i + 1 < args.len() {
+            kwh = args[i + 1].parse().unwrap_or(kwh);
+            i += 1;
+        }
+        i += 1;
+    }
+    let mut t = ffi::OmniHashTelemetrySnapshot::default();
+    unsafe {
+        ffi::omnihash_get_telemetry(&mut t);
+    }
+    let mut pools = std::collections::HashSet::new();
+    if let Some(ref p) = cfg.pool_host {
+        pools.insert(p.clone());
+    }
+    let mut addrs = std::collections::HashSet::new();
+    if let Some(ref u) = cfg.pool_user {
+        addrs.insert(u.clone());
+    }
+    let mut gov =
+        platform::governor::WorkloadGovernor::new(platform::governor::ImmutableSafetyPolicy {
+            hard_max_gpu_temp_c: cfg.max_gpu_temp_c as f32,
+            hard_max_cpu_temp_c: 90.0,
+            hard_max_wall_watts: 150.0,
+            approved_pool_hosts: pools,
+            approved_watch_addresses: addrs,
+            min_dwell_time: std::time::Duration::from_secs(0),
+            min_switch_gain_pct: 5.0,
+        });
+    let cands = vec![
+        platform::governor::WorkloadCandidate {
+            kind: platform::governor::WorkloadKind::MineSha256d,
+            target_host: cfg.pool_host.clone(),
+            payout_address: cfg.pool_user.clone(),
+            expected_gross_usd_per_hr: 0.0001,
+            expected_wall_watts: 45.0,
+            forecast_confidence: 1.0,
+            source: "DETERMINISTIC",
+        },
+        platform::governor::WorkloadCandidate {
+            kind: platform::governor::WorkloadKind::MineRandomX,
+            target_host: None,
+            payout_address: None,
+            expected_gross_usd_per_hr: 0.0016,
+            expected_wall_watts: 38.0,
+            forecast_confidence: 1.0,
+            source: "DETERMINISTIC",
+        },
+    ];
+    let _ = info;
+    let dec = gov.decide(t.gpu_temp_c as f32, 60.0, kwh, &cands);
+    println!(
+        "[GOVERNOR] Decision={:?} | Net=${:.5}/hr | Tariff=${:.3}/kWh | Reason={}",
+        dec.chosen, dec.net_usd_per_hr, dec.spot_kwh_usd, dec.reason
+    );
+    if !dec.safety_overrides_applied.is_empty() {
+        println!("[GOVERNOR OVERRIDES] {:?}", dec.safety_overrides_applied);
+    }
+}
+
+fn cmd_export_ledger(cfg: &OmniConfig, args: &[String]) {
+    let mut out_path = String::from("reports/mining/tax_ledger.csv");
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--csv" && i + 1 < args.len() {
+            out_path = args[i + 1].clone();
+            i += 1;
+        }
+        i += 1;
+    }
+    let csv = platform::ledger::build_tax_csv_from_mining_reports(
+        std::path::Path::new(mining_engine::DEFAULT_MINING_REPORTS_DIR),
+        cfg.electricity_usd_per_kwh,
+    );
+    if let Some(p) = std::path::Path::new(&out_path).parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Err(e) = std::fs::write(&out_path, csv) {
+        eprintln!("[LEDGER ERROR] {}", e);
+        std::process::exit(1);
+    }
+    println!("[LEDGER EXPORTED] {}", out_path);
 }
 
 fn main() {
@@ -907,14 +1744,46 @@ fn main() {
     }
 
     match args[1].as_str() {
-        "tui" => launch_tui_mode(info, cfg, false),
+        "tui" => launch_tui_mode(info, cfg, false, false, false),
         "run-all" => {
-            if args.iter().any(|a| a == "--tui") {
-                launch_tui_mode(info, cfg, true);
+            let (mut opts, api_port) = parse_run_all_flags(&args[2..]);
+            if opts.live_mode && opts.dry_run {
+                eprintln!(
+                    "[CONFLICT] `--live` and `--dry-run` are mutually exclusive; select one mode."
+                );
+                std::process::exit(1);
+            }
+            if !opts.stop_remote {
+                if let Err(e) = mining_engine::validate_explicit_config_files(&opts) {
+                    eprintln!("[CONFIG ERROR] {}", e);
+                    std::process::exit(1);
+                }
+            }
+            opts.instance_lock_path = Some(PathBuf::from(mining_engine::RUNALL_LOCK_FILE));
+            if opts.tui {
+                if opts.live_mode || opts.continuous {
+                    let (t, _) = mining_engine::discover_mining_targets(&info, &cfg, &opts);
+                    if t.is_empty() && !opts.dry_run {
+                        eprintln!(
+                            "[LIVE MODE BLOCKED] `--live --tui` requires at least one configured pool & valid payout address (`wallet add` / `config/wallets.toml` + `config/pools.toml`)."
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                launch_tui_mode(info, cfg, true, opts.dry_run, opts.authorize_live);
             } else {
-                run_all_headless(info, cfg);
+                run_all_headless(info, cfg, opts, api_port);
             }
         }
+        "stop" => cmd_stop(),
+        "explain-mining" => {
+            for line in mining_engine::mining_explanation_lines() {
+                println!("{}", line);
+            }
+        }
+        "daemon" => cmd_daemon(&args),
+        "governor-eval" => cmd_governor_eval(&info, &cfg, &args),
+        "export-ledger" => cmd_export_ledger(&cfg, &args),
         "hardware" | "info" => cmd_hardware(&info),
         "verify" => {
             if let Err(e) = cmd_verify(&info) {
@@ -935,6 +1804,7 @@ fn main() {
             let mut threads = info.cpu_physical_cores.max(1) as usize;
             let mut use_cpu = true;
             let mut use_gpu = false;
+            let mut compare_all = false;
             let mut cpu_mode = ffi::OMNI_CPU_AUTO;
             let mut gpu_local_size = 32u32;
             let mut gpu_stride_k = 1u32;
@@ -946,6 +1816,7 @@ fn main() {
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--compare-all" => compare_all = true,
                     "--seconds" if i + 1 < args.len() => {
                         seconds = args[i + 1].parse().unwrap_or(10);
                         i += 1;
@@ -955,7 +1826,9 @@ fn main() {
                         i += 1;
                     }
                     "--threads" if i + 1 < args.len() => {
-                        threads = args[i + 1].parse().unwrap_or(threads);
+                        if !args[i + 1].eq_ignore_ascii_case("auto") {
+                            threads = args[i + 1].parse().unwrap_or(threads);
+                        }
                         i += 1;
                     }
                     "--gpu" => use_gpu = true,
@@ -1005,22 +1878,26 @@ fn main() {
                 eprintln!("[ERROR] {}", e);
                 std::process::exit(1);
             }
-            cmd_benchmark(
-                &info,
-                &cfg,
-                seconds,
-                runs,
-                threads,
-                use_cpu,
-                use_gpu,
-                cpu_mode,
-                gpu_local_size,
-                gpu_stride_k,
-                gpu_batch,
-                adaptive,
-                algo,
-                csv_path.as_deref(),
-            );
+            if compare_all {
+                cmd_benchmark_compare_all(&info, &cfg, seconds, threads, csv_path.as_deref());
+            } else {
+                cmd_benchmark(
+                    &info,
+                    &cfg,
+                    seconds,
+                    runs,
+                    threads,
+                    use_cpu,
+                    use_gpu,
+                    cpu_mode,
+                    gpu_local_size,
+                    gpu_stride_k,
+                    gpu_batch,
+                    adaptive,
+                    algo,
+                    csv_path.as_deref(),
+                );
+            }
         }
         "mep-sweep" => {
             let mut step_ms = 750u64;

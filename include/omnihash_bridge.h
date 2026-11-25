@@ -161,7 +161,7 @@ __attribute__((aligned(64)))
 #endif
 OmniHashResult;
 
-#define OMNIHASH_TELEMETRY_ABI_VERSION 1u
+#define OMNIHASH_TELEMETRY_ABI_VERSION 2u
 #define OMNIHASH_MAX_LOGICAL_CORES 64u
 
 typedef struct {
@@ -179,6 +179,10 @@ typedef struct {
     bool     gpu_throttle_supported;
     char     gpu_throttle_label[48];
     char     os_telemetry_backend[32];
+    uint64_t process_rss_bytes;
+    uint64_t process_private_bytes;
+    char     cpu_sensor_status[64];
+    char     gpu_sensor_status[64];
 } OmniHashDetailedTelemetry;
 
 // Lifecycle & Introspection
@@ -212,9 +216,16 @@ bool omnihash_https_get(const char* host, uint16_t port, const char* path, char*
 
 // OS-Verified SChannel TCP+TLS Stream (for Stratum --tls on Windows)
 void*   omnihash_tls_connect(const char* host, uint16_t port, int32_t* out_err, char* err_buf, uint32_t err_cap);
+int32_t omnihash_tls_poll_readable(void* handle, uint32_t timeout_ms);
 int32_t omnihash_tls_send(void* handle, const uint8_t* data, uint32_t len);
 int32_t omnihash_tls_recv(void* handle, uint8_t* out_buf, uint32_t cap);
 void    omnihash_tls_close(void* handle);
+
+// OS Ctrl+C / SIGINT Signal Handling (for graceful continuous mining shutdown)
+bool    omnihash_register_ctrl_handler(void);
+bool    omnihash_ctrl_c_requested(void);
+void    omnihash_clear_ctrl_c_requested(void);
+bool    omnihash_is_pid_alive(uint32_t pid);
 
 #ifdef __cplusplus
 }

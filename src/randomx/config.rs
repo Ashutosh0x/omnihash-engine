@@ -93,6 +93,7 @@ pub struct RandomXConfig {
     pub batch_nonces: u32,
     pub electricity_usd_per_kwh: f64,
     pub pool_fee_pct: f64,
+    pub cpu_affinity_offset: usize,
 }
 
 impl Default for RandomXConfig {
@@ -106,10 +107,11 @@ impl Default for RandomXConfig {
             secure_jit: false,
             allow_fallback: true,
             max_cpu_temp_c: 90.0,
-            max_ram_used_pct: 96.5,
+            max_ram_used_pct: 90.0,
             batch_nonces: 64,
             electricity_usd_per_kwh: 0.12,
             pool_fee_pct: 1.0,
+            cpu_affinity_offset: 0,
         }
     }
 }

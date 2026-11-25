@@ -39,10 +39,12 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run_tui(
+pub fn run_tui_with_opts(
     hw: ffi::OmniHashHardwareInfo,
     app_cfg: OmniConfig,
     auto_run_all: bool,
+    auto_dry_run: bool,
+    auto_live_authorize: bool,
 ) -> Result<(), String> {
     enable_raw_mode().map_err(|e| format!("Failed enabling terminal raw mode: {}", e))?;
     let mut stdout = io::stdout();
@@ -54,11 +56,31 @@ pub fn run_tui(
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("Failed initializing Ratatui: {}", e))?;
 
+    crate::mining_engine::clear_global_stop_all();
     let coord = EngineCoordinator::start(hw, app_cfg, auto_run_all);
     let mut state = TuiState::default();
+    let mut auto_started = false;
 
     while !state.should_quit {
+        if crate::mining_engine::check_global_stop_requested() {
+            coord.send(crate::orchestrator::EngineCommand::StopLiveMining);
+            state.should_quit = true;
+            break;
+        }
         let snap = coord.get_snapshot();
+        if !auto_started
+            && (auto_dry_run || auto_live_authorize)
+            && !snap.run_all_active
+            && snap.run_all_stage.starts_with("COMPLETE")
+        {
+            auto_started = true;
+            state.screen = ScreenId::MiningEngine;
+            if auto_dry_run {
+                coord.send(crate::orchestrator::EngineCommand::StartDryRunMining);
+            } else if auto_live_authorize {
+                coord.send(crate::orchestrator::EngineCommand::StartAuthorizedLiveMining);
+            }
+        }
         terminal
             .draw(|f| draw_frame(f, &snap, &mut state))
             .map_err(|e| format!("TUI draw error: {}", e))?;
@@ -134,8 +156,16 @@ pub fn draw_frame(f: &mut Frame, snap: &EngineSnapshot, state: &mut TuiState) {
 
     if state.show_help {
         screens_net::render_help_modal(f, root);
+    } else if state.show_explain_modal {
+        screens_net::render_explain_modal(f, root);
+    } else if state.show_event_log_modal {
+        screens_net::render_event_log_modal(f, root, snap);
+    } else if state.show_history_modal {
+        screens_net::render_history_modal(f, root, snap);
     } else if state.pending_stress_auth {
         screens_net::render_stress_auth_modal(f, root);
+    } else if state.pending_live_mining_auth {
+        screens_net::render_live_mining_auth_modal(f, root, snap);
     }
 }
 
@@ -190,7 +220,7 @@ fn render_header(f: &mut Frame, area: Rect, snap: &EngineSnapshot, state: &TuiSt
 
     let hdr = Line::from(vec![
         Span::styled(
-            " OmniHash v0.5.0 ",
+            " OmniHash v0.5.3 ",
             Style::default()
                 .bg(ACCENT_TEAL)
                 .fg(ratatui::style::Color::Black)
@@ -287,7 +317,7 @@ fn render_footer(f: &mut Frame, area: Rect, snap: &EngineSnapshot, state: &TuiSt
             )),
         ])
     } else {
-        let mut keys = "[1-9/0/d/o/s] Screens  [Tab] Next  [[ / ]] Coin  [v] Verify  [b/x] Bench  [R] Run-All  [e] Export  [t] Stress  [p] Pause  [?] Help  [q] Quit".to_string();
+        let mut keys = "[1-9/0/d/o/s] Screens  [F1] Explain  [F2] HW  [F3] Pool  [F4] Earnings  [F5] Log  [F6] History  [L] Live  [D] Dry-Run  [S] Stop  [?] Help  [Q] Quit".to_string();
         if !state.search_query.is_empty() {
             keys = format!("Filter='{}' [Esc clear] | {}", state.search_query, keys);
         }
@@ -331,7 +361,7 @@ mod tests {
                 if scr == ScreenId::Overview && w >= 100 {
                     let buf = terminal.backend().buffer();
                     let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-                    assert!(text.contains("OmniHash v0.5.0"));
+                    assert!(text.contains("OmniHash v0.5.3"));
                     assert!(text.contains("BTC"));
                     assert!(text.contains("XMR"));
                 }
@@ -379,6 +409,34 @@ mod tests {
             &snap,
         );
         assert!(!st.pending_stress_auth);
+
+        // F1..F6 & Live Auth modal gating
+        st.handle_key(
+            KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+            None,
+            &snap,
+        );
+        assert!(st.show_explain_modal);
+        st.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, &snap);
+        assert!(!st.show_explain_modal);
+        st.handle_key(
+            KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
+            None,
+            &snap,
+        );
+        assert_eq!(st.screen, ScreenId::MiningEngine);
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE),
+            None,
+            &snap,
+        );
+        assert!(st.pending_live_mining_auth);
+        st.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            None,
+            &snap,
+        );
+        assert!(!st.pending_live_mining_auth);
 
         // Help toggle & quit
         st.handle_key(

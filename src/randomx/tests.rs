@@ -18,6 +18,7 @@ use crate::{ffi, wallet};
 
 #[test]
 fn test_randomx_official_consensus_vectors() {
+    let _guard = super::test_heavy_alloc_guard();
     // Runs official tevador/RandomX Light Interpreter + Light JIT + Soft-AES + Commitment
     let rep = verify_reference_vectors(false).expect("Official RandomX vectors failed");
     assert!(rep.light_interp_ok, "Light Interpreter consensus failed");
@@ -29,6 +30,7 @@ fn test_randomx_official_consensus_vectors() {
 
 #[test]
 fn test_randomx_jit_interpreter_and_aes_equivalence_and_rekey() {
+    let _guard = super::test_heavy_alloc_guard();
     let seed0 = b"test key 000";
     let seed1 = b"test key 001";
     let msg = b"This is a test";
@@ -99,6 +101,7 @@ fn test_randomx_jit_interpreter_and_aes_equivalence_and_rekey() {
 
 #[test]
 fn test_randomx_multithread_safety_and_bounds() {
+    let _guard = super::test_heavy_alloc_guard();
     let ctx = RandomXContext::new(&RandomXContextOptions {
         key: b"multithread-epoch-seed",
         mem_mode: RandomXMemoryMode::Light,
@@ -198,6 +201,7 @@ fn test_monero_stratum_protocol_and_security_filters() {
 
 #[test]
 fn test_local_monero_pool_simulator_end_to_end() {
+    let _guard = super::test_heavy_alloc_guard();
     let mut hw = ffi::OmniHashHardwareInfo::default();
     unsafe {
         ffi::omnihash_init_hardware(&mut hw);
