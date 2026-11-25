@@ -24,8 +24,27 @@ else()
     add_compile_definitions(OMNIHASH_HAS_CUDA=0)
 endif()
 
-add_library(omnihash_native STATIC ${OMNI_SOURCES})
-target_include_directories(omnihash_native PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# Vendored consensus RandomX reference engine (BSD-3-Clause)
+add_subdirectory(third_party/randomx EXCLUDE_FROM_ALL)
+if(TARGET randomx)
+    target_compile_features(randomx PUBLIC cxx_std_11)
+    if(MSVC)
+        target_compile_options(randomx PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:/wd4804 /wd4067>
+            $<$<COMPILE_LANGUAGE:CXX>:/wd4804 /wd4067>
+        )
+    endif()
+endif()
+
+add_library(omnihash_native STATIC ${OMNI_SOURCES} src/randomx_engine.cpp)
+target_include_directories(omnihash_native PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/randomx/src
+)
+target_link_libraries(omnihash_native PUBLIC randomx)
+if(WIN32)
+    target_link_libraries(omnihash_native PUBLIC advapi32)
+endif()
 
 if(MSVC)
     target_compile_options(omnihash_native PRIVATE

@@ -13,6 +13,9 @@
 omnihash.toml
 omnihash_wallets.toml
 omnihash_payouts.toml
+omnihash_xmr_wallet.toml
+omnihash_xmr_accounting.toml
+omnihash_xmr_runtime.state
 *.cookie
 *.key
 *.pem

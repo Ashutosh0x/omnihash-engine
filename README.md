@@ -1,23 +1,23 @@
 <div align="center">
 
-# OmniHash-Engine (`v0.3.1`)
+# OmniHash-Engine (`v0.4.1`)
 
-**Zero-Dependency Rust + C++20 / OpenCL / CUDA Cryptographic Hashing, Hardware Telemetry, MEP Governor & Non-Custodial Wallet Platform**
+**Zero-Dependency Rust + C++20 / OpenCL / RandomX / CUDA Cryptographic Hashing, Hardware Telemetry, MEP Governor & Non-Custodial Wallet Platform**
 
 [![Rust](https://img.shields.io/badge/Rust-2021%20(Zero%20Crates)-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![C++20](https://img.shields.io/badge/C%2B%2B20-SHA--NI%20%7C%20AVX2%20%7C%20Scrypt-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
+[![C++20](https://img.shields.io/badge/C%2B%2B20-SHA--NI%20%7C%20AVX2%20%7C%20RandomX-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
 [![OpenCL](https://img.shields.io/badge/OpenCL-3.0%20W16%20%2B%20Scrypt-FF6F00?style=for-the-badge&logo=opencl&logoColor=white)](https://www.khronos.org/opencl/)
 [![CUDA](https://img.shields.io/badge/CUDA-Optional%20nvcc%20PTX-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-zone)
 [![NVIDIA NVML](https://img.shields.io/badge/NVML-Hardware%20Board%20Telemetry-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/management-library-nvml)
 [![CMake](https://img.shields.io/badge/CMake-%2FW4%20Zero%20Warnings-064F8C?style=for-the-badge&logo=cmake&logoColor=white)](https://cmake.org/)
 [![Windows](https://img.shields.io/badge/Windows-WinHTTP%20TLS%20(SChannel%20Unverified%20Live)-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://learn.microsoft.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT%20%2B%20BSD--3--Clause-blue.svg?style=for-the-badge)](THIRD_PARTY_NOTICES.md)
 
 ### Supported Networks & Verification Status
 
 ![Bitcoin](https://img.shields.io/badge/Bitcoin-BTC%20SHA--256d%20(Verified%20PoW)-F7931A?style=flat-square&logo=bitcoin&logoColor=white)
+![Monero](https://img.shields.io/badge/Monero-XMR%20RandomX%20(19%2F19%20Consensus%20%2B%20Watch--Only%20RPC)-FF6600?style=flat-square&logo=monero&logoColor=white)
 ![Litecoin](https://img.shields.io/badge/Litecoin-LTC%20Scrypt--1024--1--1%20(Verified%20PoW)-345D9D?style=flat-square&logo=litecoin&logoColor=white)
-![Monero](https://img.shields.io/badge/Monero-XMR%20(Wallet%20%26%20RPC%20Only%20%7C%20No%20RandomX)-FF6600?style=flat-square&logo=monero&logoColor=white)
 ![Ergo](https://img.shields.io/badge/Ergo-ERG%20(Wallet%20Only%20%7C%204GB%20DAG%20Blocked)-000000?style=flat-square)
 ![Ethereum Classic](https://img.shields.io/badge/Ethereum%20Classic-ETC%20(Wallet%20Only%20%7C%204GB%20DAG%20Blocked)-328332?style=flat-square&logo=ethereum&logoColor=white)
 
@@ -27,12 +27,14 @@
 
 ## Overview
 
-**OmniHash-Engine (`v0.3.1`)** is a scratch-built, zero-fee (`0.00%` dev fee) systems benchmarking, verification, telemetry, and non-custodial wallet suite written in **pure `std` Rust (`0` external crates)** backed by an **ABI-checked C++20 / OpenCL / optional CUDA native engine**:
+**OmniHash-Engine (`v0.4.1`)** is a scratch-built, zero-fee (`0.00%` dev fee) systems benchmarking, consensus verification, telemetry, Monero RandomX CPU mining, and non-custodial watch-only wallet platform written in **pure `std` Rust (`0` external crates)** backed by an **ABI-checked C++20 / OpenCL / optional CUDA / `tevador/RandomX` native engine**:
 
 - **Verified Proof-of-Work & Hash Backends:**
+  - **Monero (`XMR`) Consensus `RandomX` (`v0.4.0`):** Real `tevador/RandomX` integration (BSD-3-Clause, `third_party/randomx/`) passing **`19/19` official test vectors** across Light Interpreter, x86_64 MASM JIT, Soft-AES, Commitment, and `2,080 MiB` Fast Mode dataset (`Fast == Light` verified). Features physical-core default pinning (`6P` on Ryzen 5 4600H), safe Fast->Light and LargePage->4KiB fallbacks, real CryptoNote JSON-RPC 2.0 Stratum (`login`/`job`/`submit`/`keepalived`), live `seed_hash` epoch switching, and isolated `--local-test` simulator.
+  - **Monero Read-Only Wallet RPC & Security Isolation (`v0.4.1`):** Watch-only public Monero address support + RFC 2617 HTTP Digest Auth JSON-RPC 2.0 client (`get_version`, `get_address`, `get_balance`, `get_transfers`, `get_height`, `get_info`), permanent blocking of spend keys, view keys, 25-word mnemonics, and transfer RPCs, plus strict separation between estimated pool work and confirmed RPC balances (`piconero -> XMR`).
   - **Bitcoin `SHA-256d`:** CPU dual-issue **SHA-NI (`sha256d_batch_shani_x2` with Pass-2 Round 60–61 early exit)**, **AVX2 8-Way SIMD**, **C++20 Scalar**, and **OpenCL `W16`** (`WG=32` Turing warp alignment, `bitselect`/`LOP3`, Pass-1 Round 0–2 host precompute, Round-60 early exit, non-spinning `clFlush` yield). Solves **Bitcoin Genesis Block #0** across all 5 backends.
   - **Litecoin `Scrypt-1024-1-1` (`RFC 7914`):** Consensus CPU (`src/scrypt.hpp`) and coalesced-VRAM OpenCL GPU (`scrypt_ltc_gpu_kernel`) engines verified against **RFC 7914 (`password`/`NaCl`)** and **Litecoin Genesis Block #0**.
-  - **`Blake2b-256` (`RFC 7693`) & `2 MiB` L3 Scratchpad:** Verified `Blake2b-256` (CPU/GPU) plus a clearly labeled synthetic `2 MiB` L3 cache/RAM stress benchmark (explicitly **not** Monero consensus RandomX).
+  - **`Blake2b-256` (`RFC 7693`) & `2 MiB` L3 Scratchpad:** Verified `Blake2b-256` (CPU/GPU) plus a separate synthetic `2 MiB` L3 cache/RAM stress benchmark (strictly isolated from consensus RandomX).
 - **Scientific Benchmarking & Interleaved A/B (`ab-test`, `mep-sweep`, `stress-max`):** Barrier-synchronized monotonic timers, cache-line padded counters, **interleaved `A/B/A/B` 95% confidence-interval comparisons**, **EMPIRICAL `EFFICIENCY` (GPU-only `WG=32`) / `BALANCED` / `PERFORMANCE` profiles**, and full **12-thread CPU + GPU simultaneous max-potential stress testing** (`stress-max`).
 - **Module 17 Non-Custodial Wallet Manager (`wallet`):** Watch-only multi-chain receiving address validation (`BTC`, `XMR`, `ERG`, `LTC`, `ETC`), private-key/WIF/xprv/mnemonic blocking, read-only JSON-RPC allowlist, credential redaction, and `SimulatedLocal` vs on-chain `Confirmed` TX segregation.
 
@@ -73,20 +75,39 @@ All percentage gains compare against the non-regressed `v0.1.0` baseline alongsi
 | **4. `2 MiB` L3 Scratchpad + `Blake2b`** | **CPU `4T` (`8 MiB` total working set)** | **Synthetic Stress (`NOT RandomX`)** | **`165.96 kH/s`** | Hammers Zen 2 L3 & DDR4 bus (`76–78%` RAM) |
 | **Overall Hardware Safety** | All 6P/12L CPU (`100%`) + GPU | `0` errors / TDR resets | **`73.4 W` mean (`74.5 W` peak)** | Peak **`67.0 °C`**, End **`66.0 °C`**, `0` thermal backoffs |
 
-### 4. Verification & Build Quality Matrix
+### 4. Monero RandomX Consensus Benchmarks (`v0.4.0` / `v0.4.1`, [RANDOMX_BENCHMARK_RESULTS.csv](reports/RANDOMX_BENCHMARK_RESULTS.csv))
+
+Measured directly on `AMD Ryzen 5 4600H` (`AES-NI + AVX2 + x86_64 JIT`, Windows `4 KiB` pages because `SeLockMemoryPrivilege` is disabled on non-elevated sessions):
+
+| Configuration (`Ryzen 5 4600H`) | Mode & Alloc | Mean H/s | Peak H/s | Est CPU W (`OS_TDP_ESTIMATE`) | Efficiency (H/W) | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Light + C++ Interpreter (`6T`)** | `256 MiB`, Hard-AES | `12.50 H/s` | `12.68 H/s` | `31.54 W` | `0.40 H/W` | Portable reference fallback (`1.00×`) |
+| **Light + JIT + Soft-AES (`6T`)** | `256 MiB`, Soft-AES | `266.68 H/s` | `270.40 H/s` | `31.49 W` | `8.47 H/W` | `21.3×` over Interpreter |
+| **Light + JIT + Hard-AES (`6T`)** | `256 MiB`, AES-NI | `287.33 H/s` | `290.41 H/s` | `30.87 W` | `9.31 H/W` | `12T` SMT scales Light to **`436.54 H/s`** (`9.90 H/W`) |
+| **Fast (`1T` Physical)** | `2,336 MiB`, JIT + AES-NI | `306.87 H/s` | `330.20 H/s` | `19.73 W` | `15.55 H/W` | Dataset init `5,307.8 ms` |
+| **Fast (`4T` Physical, `8 MiB` <= L3)** | `2,336 MiB`, JIT + AES-NI | `864.66 H/s` | `923.45 H/s` | `27.68 W` | `31.24 H/W` | Fits cleanly in 8 MiB Ryzen L3 |
+| **Fast (`6T` Physical — Default)** | `2,336 MiB`, JIT + AES-NI | **`1,135.56 H/s`** | **`1,197.17 H/s`** | `32.68 W` | **`34.74 H/W`** | **Peak H/W (`90.8×` vs Interp)**; beats `8T` |
+| **Fast (`8T` SMT)** | `2,336 MiB`, JIT + AES-NI | `1,068.20 H/s` | `1,085.35 H/s` | `39.93 W` | `26.75 H/W` | **Regresses `-6%`** vs `6T` due to L3/SMT contention |
+| **Fast (`12T` All SMT)** | `2,336 MiB`, JIT + AES-NI | `1,163.82 H/s` | `1,168.56 H/s` | `44.30 W` | `26.27 H/W` | Only `+2.5%` H/s for `+35.5%` power (`-24% H/W`) |
+| **Simultaneous GPU BTC + CPU XMR** | `6T` Fast XMR + `GTX 1650 Ti` BTC | **`1,068.94 H/s`** XMR + **`727.25 MH/s`** BTC | — | `35.3 W` CPU + `48.7 W` GPU | — | Both steady `<= 68 °C` (`-1.08%` GPU / `-5.87%` CPU vs solo) |
+
+> **Honest Economics:** At `1,135.56 H/s` (`32.68 W`), `7.730e11` Monero difficulty (`~6.442 GH/s`), `~$500/XMR`, and `$0.12/kWh`: gross yield is `0.00007615 XMR/day` (`$0.0377/day` after 1% fee) vs `$0.0941/day` electricity = **`-$0.0564/day`** (`Break-Even <= $0.04806/kWh`).
+
+### 5. Verification & Build Quality Matrix
 
 | Check / Suite | Scope | Latest Result |
 | :--- | :--- | :--- |
-| **CMake `/W4` Native Build** | `cpu_engine.cpp`, `gpu_opencl.cpp`, `telemetry.cpp`, `net_tls.cpp`, `scrypt.hpp` | **PASS (`0` warnings, `EXIT=0`)** |
-| **Rust `fmt` & `clippy`** | `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` | **PASS (`0` warnings, `EXIT=0`)** |
-| **Rust Unit + Fuzz + Integration Tests** | `cargo test --all` (NIST SHA-256, `500+` parser fuzz, Stratum sim, wallet) | **PASS (`9/9` unit + `4/4` integration)** |
-| **Cryptographic Verify (`verify`)** | BTC Block #0 (5 backends), 32 random, `u32::MAX` wrap, `Blake2b`, `RFC 7914` Scrypt, LTC Block #0 | **PASS (`EXIT=0`, CPU == GPU Scrypt)** |
-| **Module 17 Wallet Suite (`wallet test`)** | Address codecs, wrong-net reject, secret/RPC blocks, HTTP 401, live Hal Finney TX (`--live-lookup`) | **PASS (`13/13` checks, `0` failed)** |
-| **Transport & TLS Status** | WinHTTP HTTPS APIs & local/public TCP Stratum vs Windows SChannel TLS | **HTTPS & TCP Live PASS · SChannel TLS Compiled Only / Unverified Live** |
+| **CMake `/W4` Native Build** | `cpu_engine.cpp`, `gpu_opencl.cpp`, `telemetry.cpp`, `net_tls.cpp`, **`randomx_engine.cpp`** | **PASS (`0` warnings on OmniHash files, `EXIT=0`)** |
+| **Rust `fmt` & `clippy`** | `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` | **PASS (`0` warnings, `EXIT=0`)** |
+| **Rust Unit + Integration Suites** | `cargo test --all` (`17` unit tests + `5` CLI integration tests, mock Digest wallet RPC & pools) | **PASS (`17/17` unit + `5/5` integration)** |
+| **Monero RandomX Verify (`randomx verify`)** | `19/19` official `tevador/RandomX` vectors: Light Interp == Light JIT == Soft-AES == Fast 2080 MiB + Commitment | **PASS (`19/19` PASSED, `EXIT=0`)** |
+| **Crypto Multi-Algo Verify (`verify`)** | BTC Block #0 (5 backends), 32 random, `u32::MAX` wrap, `Blake2b`, `RFC 7914` Scrypt, LTC Block #0 | **PASS (`EXIT=0`, CPU == GPU Scrypt)** |
+| **Module 17 Wallet Suite (`wallet test`)** | BTC/LTC/XMR/ERG/ETC codecs, wrong-net/secret blocks, HTTP 401 Digest/Basic, Monero secret isolation | **PASS (`13/13` legacy + Monero proofs PASSED)** |
+| **Transport & TLS Status** | WinHTTP HTTPS APIs, CryptoNote TCP + HTTP Digest RPC vs Windows SChannel TLS | **HTTPS, TCP & Digest RPC PASS · SChannel TLS Compiled / Live Untested** |
 
 > **Engineering Reality Disclosures:**
 > 1. **1-Second Alternation (`~534` vs `~567 MH/s`):** Discrete batch completion quantization (`33.55M` nonces/launch ≈ `61.2 ms`) yields `16` vs `17` completed batches per `1.005s` polling window; total run stats use post-`clFinish` barriers.
-> 2. **Economics:** Even at `~1.95e7 H/J`, consumer SHA-256d (`~0.02 GH/J`) is `~3,000–5,500×` below break-even (`~60–110 GH/J` at `1.348e14` BTC diff & `$0.12/kWh`), and `~30 kH/s` LTC Scrypt is non-competitive vs Scrypt ASICs. Late-2026 **Etchash / KawPow / Autolykos2** DAGs exceed 4 GiB usable Windows VRAM, and **RandomX** (`XMR`) is **NOT IMPLEMENTED**.
+> 2. **Economics:** Even at `~1.95e7 H/J`, consumer SHA-256d (`~0.02 GH/J`) is `~3,000–5,500×` below break-even (`~60–110 GH/J`), `~30 kH/s` LTC Scrypt cannot compete with Scrypt ASICs, and RandomX at `~1.14 kH/s` breaks even only below `~$0.048/kWh`. Late-2026 **Etchash / KawPow / Autolykos2** GPU DAGs exceed 4 GiB usable Windows VRAM.
 > 3. **Telemetry Labels:** GPU watts use hardware **`NVML_SENSOR`**, while Windows CPU watts use **`OS_TDP_ESTIMATE`** (`!= total laptop wall power`).
 
 ---
@@ -99,28 +120,33 @@ flowchart TB
 
     subgraph Core["Rust Orchestration, Benchmarks & Security Modules"]
         MEP["MEP Governor, A/B Test & stress-max (src/mep.rs)"]
-        STR["Stratum V1 Client & Local Sim (src/stratum.rs)"]
+        RXM["Monero RandomX Miner & CryptoNote Pool (src/randomx/*)"]
+        STR["BTC Stratum V1 Client & Local Sim (src/stratum.rs)"]
         ARB["Profitability & VRAM DAG Arbiter (src/arbiter.rs)"]
         NET["Live Network & Subscribe Probes (src/network.rs)"]
-        WAL["Module 17 Non-Custodial Wallet (src/wallet.rs)"]
+        WAL["Module 17 Wallet & Monero Read-Only Digest RPC (src/wallet.rs + monero_wallet.rs)"]
         CFG["Config & Secret Redaction (src/config.rs)"]
     end
 
-    subgraph ABI["ABI-Checked FFI Bridge & CI"]
-        FFI["Rust FFI + offset_of! Guards (src/ffi.rs)"]
-        HDR["64B-Aligned C Bridge (include/omnihash_bridge.h)"]
-        CI["MIT LICENSE + GitHub Actions CI (.github/workflows/ci.yml)"]
+    subgraph ABI["ABI-Checked FFI Bridges & CI"]
+        FFI["Rust Core FFI + offset_of! Guards (src/ffi.rs)"]
+        HDR["64B-Aligned Core C Bridge (include/omnihash_bridge.h)"]
+        RXH["Versioned RandomX C ABI Bridge (include/randomx_engine.hpp)"]
+        CI["MIT + BSD-3 Notices + GitHub Actions CI (.github/workflows/ci.yml)"]
     end
 
-    subgraph Native["Native C++20 / OpenCL / Optional CUDA Engine (CMake /W4)"]
+    subgraph Native["Native C++20 / OpenCL / RandomX / Optional CUDA Engine (CMake /W4)"]
         CPU["CPU: SHA-NI x2 R60, AVX2, Scalar, Scrypt, Blake2b, L3 (src/cpu_engine.cpp + scrypt.hpp)"]
+        RXC["RandomX Wrapper: HugePages/NUMA Probe, Light/Fast, Pipelined Batch (src/randomx_engine.cpp)"]
+        RX3["Upstream tevador/RandomX BSD-3 Core: Argon2, Superscalar, MASM JIT (third_party/randomx/)"]
         OCL["OpenCL 3.0: W16 LOP3 + clFlush Yield + Scrypt GPU (src/gpu_opencl.cpp)"]
         CUDA["Optional Native CUDA Kernel via nvcc (src/gpu_engine.cu)"]
         TEL["Physical-First Pinning, NVML Sensors, OS TDP Est (src/telemetry.cpp)"]
-        TLS["WinHTTP HTTPS (Live) & SChannel TLS (Compiled Only) (src/net_tls.cpp)"]
+        TLS["WinHTTP HTTPS & SChannel TLS (src/net_tls.cpp)"]
     end
 
     CLI --> MEP
+    CLI --> RXM
     CLI --> STR
     CLI --> ARB
     CLI --> NET
@@ -132,6 +158,8 @@ flowchart TB
     ARB --> FFI
     NET --> FFI
     WAL --> FFI
+    RXM --> RXH
+    RXM --> WAL
 
     FFI <-->|"128B WorkPayload / 256B Result"| HDR
     HDR --> CPU
@@ -139,6 +167,8 @@ flowchart TB
     HDR --> CUDA
     HDR --> TEL
     HDR --> TLS
+    RXH --> RXC
+    RXC --> RX3
 ```
 
 ---
@@ -170,6 +200,18 @@ cargo build --release
 # Consensus check: SHA-256d (5 backends), Blake2b-256, RFC 7914 Scrypt & Litecoin Block #0 (CPU+GPU)
 .\target\release\omnihash-engine.exe verify
 
+# Monero RandomX subsystem (hardware probe, 19/19 consensus check, Fast/Light bench, local pool sim, profitability)
+.\target\release\omnihash-engine.exe randomx hardware
+.\target\release\omnihash-engine.exe randomx verify
+.\target\release\omnihash-engine.exe randomx benchmark --threads 6 --mode fast --seconds 5 --runs 3 --csv reports/RANDOMX_BENCHMARK_RESULTS.csv
+.\target\release\omnihash-engine.exe randomx pool --local-test
+.\target\release\omnihash-engine.exe randomx profitability --hashrate 1135.56 --watts 32.68 --network-diff 773000000000 --xmr-usd 500 --offline
+
+# Monero read-only watch-only wallet & unified dashboard (spend/view/seed keys strictly rejected)
+.\target\release\omnihash-engine.exe wallet monero connect --address <PUBLIC_XMR_ADDR> --wallet-rpc http://127.0.0.1:18082/json_rpc --rpc-user ro --rpc-pass-env OMNIHASH_XMR_RPC_PASS
+.\target\release\omnihash-engine.exe wallet monero status
+.\target\release\omnihash-engine.exe monero dashboard
+
 # Full self-test suite (crypto, Stratum simulator, VRAM guard, stability smoke)
 .\target\release\omnihash-engine.exe test-all
 
@@ -200,6 +242,14 @@ cargo build --release
 
 | Report | Contents |
 | :--- | :--- |
+| [RANDOMX_IMPLEMENTATION_REPORT.md](reports/RANDOMX_IMPLEMENTATION_REPORT.md) | `v0.4.0` C++20/C ABI bridge over `tevador/RandomX`, Fast/Light/JIT, scheduler & CryptoNote pool |
+| [RANDOMX_BENCHMARK_REPORT.md](reports/RANDOMX_BENCHMARK_REPORT.md) | `1T–12T` Fast vs Light scaling, JIT vs Interp, Soft-AES, XMR+BTC co-execution & profitability |
+| [RANDOMX_SECURITY_AUDIT.md](reports/RANDOMX_SECURITY_AUDIT.md) | `Arc<RandomXContext>` lifetime proof, FFI bounds guards, credential filters & huge-page diagnostics |
+| [RANDOMX_VERIFICATION_REPORT.md](reports/RANDOMX_VERIFICATION_REPORT.md) | `19/19` RandomX reference vector verification + preserved BTC/LTC/Blake2b test ledger |
+| [MONERO_WALLET_INTEGRATION.md](reports/MONERO_WALLET_INTEGRATION.md) | `v0.4.1` Watch-only XMR address + HTTP Digest `monero-wallet-rpc` integration |
+| [MONERO_WALLET_SECURITY_AUDIT.md](reports/MONERO_WALLET_SECURITY_AUDIT.md) | 11/11 Zero-key-material isolation proofs, read-only RPC allowlist & auth error sanitization |
+| [MONERO_POOL_ACCOUNTING.md](reports/MONERO_POOL_ACCOUNTING.md) | Separation of estimated pool shares vs `piconero` confirmed wallet RPC receipts |
+| [MONERO_INTEGRATION_VERIFICATION.md](reports/MONERO_INTEGRATION_VERIFICATION.md) | End-to-end mock Digest wallet RPC, local Monero pool simulator & CLI roundtrip results |
 | [V031_OPTIMIZATION_AND_STRESS_REPORT.md](reports/V031_OPTIMIZATION_AND_STRESS_REPORT.md) | `stress-max` 12T+GPU verdict, `RFC 7914` LTC Scrypt, interleaved `A/B` 95% CI, CPU R60 & `clFlush` yield |
 | [V030_OPTIMIZATION_REPORT.md](reports/V030_OPTIMIZATION_REPORT.md) | Core `v0.3.0` architecture overhaul & baseline comparison |
 | [V030_CPU_ANALYSIS.md](reports/V030_CPU_ANALYSIS.md) | Ryzen 5 4600H `1..12T` scaling, physical-core pinning fix, Scalar vs AVX2 vs SHA-NI |
@@ -212,10 +262,11 @@ cargo build --release
 | [SECURITY_AUDIT.md](reports/SECURITY_AUDIT.md) | WinHTTP TLS, SChannel status, Module 17 guardrails & ABI safety audit |
 | [NETWORK_VALIDATION.md](reports/NETWORK_VALIDATION.md) | Verified separation of local sims, live TLS APIs, timeouts & unconfigured blocks |
 | [KNOWN_LIMITATIONS.md](reports/KNOWN_LIMITATIONS.md) | Unimplemented altcoin kernels, 4 GiB VRAM DAG bounds, EC power clamp & Windows RAPL |
-| Raw CSVs | [V031_MAX_STRESS.csv](reports/V031_MAX_STRESS.csv) · [V031_AB_WG32_VS_64.csv](reports/V031_AB_WG32_VS_64.csv) · [V031_EXPERIMENTS.csv](reports/V031_EXPERIMENTS.csv) · [V030_BENCHMARK_RESULTS.csv](reports/V030_BENCHMARK_RESULTS.csv) · [BENCHMARK_RESULTS.csv](reports/BENCHMARK_RESULTS.csv) |
+| Raw CSVs | [RANDOMX_BENCHMARK_RESULTS.csv](reports/RANDOMX_BENCHMARK_RESULTS.csv) · [V031_MAX_STRESS.csv](reports/V031_MAX_STRESS.csv) · [V031_AB_WG32_VS_64.csv](reports/V031_AB_WG32_VS_64.csv) · [V031_EXPERIMENTS.csv](reports/V031_EXPERIMENTS.csv) · [V030_BENCHMARK_RESULTS.csv](reports/V030_BENCHMARK_RESULTS.csv) · [BENCHMARK_RESULTS.csv](reports/BENCHMARK_RESULTS.csv) |
 
 ---
 
-## License
+## License & Third-Party Attribution
 
 MIT License — see [LICENSE](LICENSE). `0.00%` Developer Fee. Strictly Non-Custodial.
+Vendored `third_party/randomx/` (`tevador/RandomX`) is distributed under the **BSD-3-Clause License** — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

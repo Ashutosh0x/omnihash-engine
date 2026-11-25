@@ -2,7 +2,9 @@ mod arbiter;
 mod config;
 mod ffi;
 mod mep;
+mod monero_wallet;
 mod network;
+mod randomx;
 mod stratum;
 mod wallet;
 
@@ -20,8 +22,8 @@ impl Drop for HardwareGuard {
 
 fn print_banner() {
     println!("==================================================================");
-    println!("  OmniHash-Engine v0.3.1 | Zero-Fee C++20 / OpenCL / CUDA / Rust  ");
-    println!("  Production Telemetry, Verification & Stratum Platform           ");
+    println!("  OmniHash-Engine v0.4.1 | Zero-Fee C++20 / OpenCL / RandomX / Rust");
+    println!("  Production Telemetry, Verification, RandomX & Stratum Platform  ");
     println!("==================================================================");
 }
 
@@ -30,6 +32,8 @@ fn print_usage() {
     println!("Commands:");
     println!("  hardware (or info)    Inspect CPU ISA, RAM, NVML GPU, OpenCL, RAPL, & sensors");
     println!("  verify                Consensus & differential verification (SHA-256d 5-way + Blake2b + LTC Scrypt)");
+    println!("  randomx               Monero RandomX CPU engine (hardware|verify|benchmark|pool|stop|status|profitability|wallet|earnings|payout-history)");
+    println!("  monero dashboard      Unified Monero RandomX miner hardware, wallet RPC & earnings dashboard");
     println!("  benchmark             Reproducible benchmark with barrier sync, median/stddev/min/max & power attribution");
     println!("                        [--seconds N] [--runs R] [--threads N] [--gpu] [--no-cpu]");
     println!("                        [--scalar|--avx2] [--local-size W] [--gpu-k K] [--gpu-batch N] [--adaptive]");
@@ -1046,6 +1050,21 @@ fn main() {
         }
         "wallet" => {
             wallet::handle_wallet_command(&args, &info);
+        }
+        "randomx" => {
+            randomx::handle_randomx_command(&args, &info, &cfg);
+        }
+        "monero" => {
+            let sub = args.get(2).map(String::as_str).unwrap_or("dashboard");
+            if sub == "dashboard" {
+                monero_wallet::cmd_monero_dashboard(
+                    monero_wallet::DEFAULT_MONERO_WALLET_CONFIG,
+                    monero_wallet::DEFAULT_MONERO_ACCOUNTING_FILE,
+                    &info,
+                );
+            } else {
+                randomx::handle_randomx_command(&args, &info, &cfg);
+            }
         }
         "ab-test" => {
             let mut seconds = 15u64;

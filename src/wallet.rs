@@ -1,3 +1,5 @@
+pub use crate::monero_wallet::*;
+
 use crate::config;
 use crate::ffi;
 use crate::stratum;
@@ -23,8 +25,10 @@ pub const ALLOWED_READONLY_RPC_METHODS: &[&str] = &[
     "listreceivedbyaddress",
     "get_info",
     "get_version",
+    "get_address",
     "get_balance",
     "get_transfers",
+    "get_height",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,11 +153,15 @@ pub fn evaluate_network_mining_support(
         },
         NetworkKind::Monero => HardwareMiningSupport {
             network,
-            miner_implemented: false,
-            hardware_verified: hw.system_ram_bytes >= 4 * 1024 * 1024 * 1024,
-            enabled_for_mining: false,
-            summary: "NOT IMPLEMENTED (RandomX CPU PoW missing; wallet & RPC management only)"
-                .to_string(),
+            miner_implemented: true,
+            hardware_verified: hw.system_ram_bytes >= 512 * 1024 * 1024,
+            enabled_for_mining: hw.system_ram_bytes >= 512 * 1024 * 1024,
+            summary: format!(
+                "VERIFIED (Official tevador/RandomX v1 on {}P/{}L CPU | PhysFree {:.2} GiB)",
+                hw.cpu_physical_cores,
+                hw.cpu_logical_cores,
+                (hw.system_ram_free_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+            ),
         },
         NetworkKind::Ergo => HardwareMiningSupport {
             network,
@@ -1697,10 +1705,15 @@ pub fn print_wallet_usage() {
     println!("  omnihash-engine wallet test [--rpc-url URL] [--live-lookup]");
     println!("  omnihash-engine wallet payout-history [--network <net>] [--env <env>] [--lookup-txid TXID]");
     println!("                                      [--record-sim --pool P --txid ID --amount A] [--ledger PATH]");
+    println!("  omnihash-engine wallet monero <connect|status|address|balance|transactions|rewards|disconnect> [...]");
 }
 
 pub fn handle_wallet_command(args: &[String], hw: &ffi::OmniHashHardwareInfo) {
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
+    if sub == "monero" {
+        crate::monero_wallet::handle_wallet_monero_cli(args, hw);
+        return;
+    }
     let mut cfg_path = DEFAULT_WALLET_CONFIG_PATH.to_string();
     let mut ledger_path = DEFAULT_PAYOUT_HISTORY_PATH.to_string();
     let mut network_str: Option<String> = None;

@@ -53,8 +53,13 @@ fn main() {
         panic!("CMake build step failed with status: {}", bld_status);
     }
 
+    println!("cargo:rerun-if-changed=include/randomx_engine.hpp");
+    println!("cargo:rerun-if-changed=src/randomx_engine.cpp");
     println!("cargo:rustc-link-search=native={}", lib_out_str);
     println!("cargo:rustc-link-lib=static=omnihash_native");
+    println!("cargo:rustc-link-lib=static=randomx");
+    #[cfg(target_os = "windows")]
+    println!("cargo:rustc-link-lib=dylib=advapi32");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {

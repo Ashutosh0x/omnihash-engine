@@ -175,3 +175,119 @@ fn integration_cli_wallet_management_and_validation() {
     let _ = std::fs::remove_file(&tmp_cfg);
     let _ = std::fs::remove_file(&tmp_ledger);
 }
+
+#[test]
+fn integration_cli_randomx_and_monero_security() {
+    let bin = env!("CARGO_BIN_EXE_omnihash-engine");
+
+    let rx_hw = Command::new(bin)
+        .args(["randomx", "hardware"])
+        .output()
+        .expect("Failed executing randomx hardware");
+    assert!(rx_hw.status.success(), "randomx hardware failed");
+    let hw_s = String::from_utf8_lossy(&rx_hw.stdout);
+    assert!(hw_s.contains("AES-NI="));
+    assert!(hw_s.contains("Huge Pages"));
+
+    let rx_ver = Command::new(bin)
+        .args(["randomx", "verify", "--no-fast"])
+        .output()
+        .expect("Failed executing randomx verify");
+    assert!(rx_ver.status.success(), "randomx verify failed");
+    let ver_s = String::from_utf8_lossy(&rx_ver.stdout);
+    assert!(ver_s.contains("ALL RANDOMX CONSENSUS REFERENCE VECTORS PASSED"));
+
+    let rx_pool = Command::new(bin)
+        .args(["randomx", "pool", "--local-test", "--threads", "2"])
+        .output()
+        .expect("Failed executing randomx pool --local-test");
+    assert!(rx_pool.status.success(), "randomx pool --local-test failed");
+    let pool_s = String::from_utf8_lossy(&rx_pool.stdout);
+    assert!(pool_s.contains("[LOCAL SIMULATOR PASS]"));
+
+    let sec_spend = Command::new(bin)
+        .args([
+            "wallet",
+            "monero",
+            "connect",
+            "--spend-key",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ])
+        .output()
+        .expect("Failed running wallet monero connect --spend-key");
+    assert!(!sec_spend.status.success());
+    assert!(String::from_utf8_lossy(&sec_spend.stderr).contains("SECURITY BLOCK"));
+
+    let sec_seed = Command::new(bin)
+        .args(["wallet", "monero", "connect", "--mnemonic", "test phrase"])
+        .output()
+        .expect("Failed running wallet monero connect --mnemonic");
+    assert!(!sec_seed.status.success());
+    assert!(String::from_utf8_lossy(&sec_seed.stderr).contains("SECURITY BLOCK"));
+
+    let dash = Command::new(bin)
+        .args(["monero", "dashboard"])
+        .output()
+        .expect("Failed running monero dashboard");
+    assert!(dash.status.success());
+    assert!(String::from_utf8_lossy(&dash.stdout).contains("Monero Watch-Only Wallet Status"));
+
+    let tmp_xmr_cfg = std::env::temp_dir().join("omnihash_integ_xmr_wallet.toml");
+    let _ = std::fs::remove_file(&tmp_xmr_cfg);
+    let xmr_pub = "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A";
+    let conn = Command::new(bin)
+        .args([
+            "wallet",
+            "monero",
+            "connect",
+            "--env",
+            "mainnet",
+            "--address",
+            xmr_pub,
+            "--pool",
+            "127.0.0.1:3333",
+            "--worker",
+            "integ_rx",
+            "--config",
+            &tmp_xmr_cfg.to_string_lossy(),
+        ])
+        .output()
+        .expect("Failed wallet monero connect");
+    assert!(conn.status.success(), "wallet monero connect failed");
+
+    let st = Command::new(bin)
+        .args([
+            "wallet",
+            "monero",
+            "status",
+            "--config",
+            &tmp_xmr_cfg.to_string_lossy(),
+        ])
+        .output()
+        .expect("Failed wallet monero status");
+    assert!(st.status.success());
+    let st_s = String::from_utf8_lossy(&st.stdout);
+    assert!(
+        st_s.contains("44AF****3A"),
+        "Expected masked address after save+reload: {}",
+        st_s
+    );
+    assert!(
+        !st_s.contains("SECURITY BLOCK"),
+        "Own saved config triggered block: {}",
+        st_s
+    );
+
+    let disc = Command::new(bin)
+        .args([
+            "wallet",
+            "monero",
+            "disconnect",
+            "--config",
+            &tmp_xmr_cfg.to_string_lossy(),
+        ])
+        .output()
+        .expect("Failed wallet monero disconnect");
+    assert!(disc.status.success());
+    let _ = std::fs::remove_file(&tmp_xmr_cfg);
+}

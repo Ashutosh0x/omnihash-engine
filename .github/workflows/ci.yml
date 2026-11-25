@@ -38,3 +38,4 @@ jobs:
         run: |
           cargo build --release
           .\target\release\omnihash-engine.exe verify
+          .\target\release\omnihash-engine.exe randomx verify --no-fast

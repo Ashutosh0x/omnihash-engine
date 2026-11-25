@@ -47,7 +47,7 @@ pub fn run_workload_arbiter(info: &OmniHashHardwareInfo, cfg: &OmniConfig) {
         "  - RFC 7693 Blake2b-256              : IMPLEMENTED & VERIFIED (CPU Scalar, OpenCL GPU)"
     );
     println!("  - Scratchpad-2MiB L3 Benchmark      : IMPLEMENTED (Synthetic memory-hard test; NOT RandomX)");
-    println!("  - Monero RandomX                    : NOT IMPLEMENTED (Omitted from yield claims)");
+    println!("  - Monero RandomX (v1)               : IMPLEMENTED & VERIFIED (tevador/RandomX C++20 ABI + CPU physical-first)");
     println!("  - Ergo Autolykos2                   : NOT IMPLEMENTED (VRAM DAG check only)");
 
     println!("\n--- Live VRAM & Hardware Capacity Check ---");
@@ -195,7 +195,7 @@ pub fn run_workload_arbiter(info: &OmniHashHardwareInfo, cfg: &OmniConfig) {
             "  (typically 0.0005-0.005 BTC) make real payouts unreachable on consumer SHA-256d."
         );
         println!(
-            "  Unsupported altcoin algorithms (RandomX/Autolykos2) are marked NOT IMPLEMENTED."
+            "  Unsupported altcoin algorithms (Autolykos2/Etchash) are marked NOT IMPLEMENTED; run `omnihash-engine randomx profitability` for Monero RandomX."
         );
     } else {
         println!(
