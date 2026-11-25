@@ -41,7 +41,8 @@ pub fn run_workload_arbiter(info: &OmniHashHardwareInfo, cfg: &OmniConfig) {
     );
 
     println!("\n--- Algorithm Implementation & Consensus Registry Audit ---");
-    println!("  - Bitcoin Double-SHA-256 (SHA-256d) : IMPLEMENTED & VERIFIED (CPU SHA-NI, Scalar, OpenCL, Rust)");
+    println!("  - Bitcoin Double-SHA-256 (SHA-256d) : IMPLEMENTED & VERIFIED (CPU SHA-NI, AVX2, Scalar, OpenCL, Rust)");
+    println!("  - Litecoin Scrypt-1024-1-1          : IMPLEMENTED & VERIFIED (CPU & OpenCL; consumer hardware non-competitive vs L7/L9 ASICs)");
     println!(
         "  - RFC 7693 Blake2b-256              : IMPLEMENTED & VERIFIED (CPU Scalar, OpenCL GPU)"
     );

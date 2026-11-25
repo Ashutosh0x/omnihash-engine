@@ -1,5 +1,6 @@
 #include "omnihash_bridge.h"
 #include "sha256_scalar.hpp"
+#include "scrypt.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -370,10 +371,58 @@ void sha256d_batch_shani_x2(
             if (r + 16 >= 52) {
                 r4_x2(m1A, m1B, 52);
                 r4_x2(m2A, m2B, 56);
-                r4_x2(m3A, m3B, 60);
                 break;
             }
         }
+
+        if (skip_last_hash) {
+            const __m128i K60 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(omnihash::SHA256_K + 60));
+            const __m128i w60A = _mm_add_epi32(m3A, K60);
+            const __m128i w60B = _mm_add_epi32(m3B, K60);
+            cdghA = _mm_sha256rnds2_epu32(cdghA, abefA, w60A);
+            cdghB = _mm_sha256rnds2_epu32(cdghB, abefB, w60B);
+
+            const uint32_t h7A = static_cast<uint32_t>(_mm_cvtsi128_si32(cdghA)) + omnihash::SHA256_IV[7];
+            if (omnihash::bswap32(h7A) <= tgt_msw) {
+                abefA = _mm_sha256rnds2_epu32(abefA, cdghA, _mm_shuffle_epi32(w60A, 0x0E));
+                uint32_t stA[8];
+                const __m128i abcdA = _mm_add_epi32(_mm_shuffle_epi32(_mm_unpackhi_epi64(cdghA, abefA), 0x1B), iv_abcd);
+                const __m128i efghA = _mm_add_epi32(_mm_shuffle_epi32(_mm_unpacklo_epi64(cdghA, abefA), 0x1B), iv_efgh);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(stA + 0), abcdA);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(stA + 4), efghA);
+                if (omnihash::hash_meets_target(stA, target_be)) {
+                    done += 1;
+                    *out_found = true;
+                    *out_win_nonce = nA;
+                    std::memcpy(last_state, stA, sizeof(stA));
+                    *out_done = done;
+                    return;
+                }
+            }
+
+            const uint32_t h7B = static_cast<uint32_t>(_mm_cvtsi128_si32(cdghB)) + omnihash::SHA256_IV[7];
+            if (omnihash::bswap32(h7B) <= tgt_msw) {
+                abefB = _mm_sha256rnds2_epu32(abefB, cdghB, _mm_shuffle_epi32(w60B, 0x0E));
+                uint32_t stB[8];
+                const __m128i abcdB = _mm_add_epi32(_mm_shuffle_epi32(_mm_unpackhi_epi64(cdghB, abefB), 0x1B), iv_abcd);
+                const __m128i efghB = _mm_add_epi32(_mm_shuffle_epi32(_mm_unpacklo_epi64(cdghB, abefB), 0x1B), iv_efgh);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(stB + 0), abcdB);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(stB + 4), efghB);
+                if (omnihash::hash_meets_target(stB, target_be)) {
+                    done += 2;
+                    *out_found = true;
+                    *out_win_nonce = nB;
+                    std::memcpy(last_state, stB, sizeof(stB));
+                    *out_done = done;
+                    return;
+                }
+            }
+
+            done += 2;
+            continue;
+        }
+
+        r4_x2(m3A, m3B, 60);
 
         const __m128i efghA = _mm_add_epi32(_mm_shuffle_epi32(_mm_unpacklo_epi64(cdghA, abefA), 0x1B), iv_efgh);
         const uint32_t mswA = omnihash::bswap32(static_cast<uint32_t>(_mm_extract_epi32(efghA, 3)));
@@ -761,7 +810,10 @@ extern "C" void omnihash_execute_cpu_batch(const OmniHashWorkPayload* work, Omni
         std::snprintf(result->backend_used, sizeof(result->backend_used), "CPU Scratchpad-2M");
         uint32_t kb = work->scratchpad_kb >= 64 ? work->scratchpad_kb : 2048u;
         size_t words = (static_cast<size_t>(kb) * 1024u) / sizeof(uint64_t);
-        std::vector<uint64_t> scratch(words);
+        thread_local std::vector<uint64_t> scratch;
+        if (scratch.size() != words) {
+            scratch.resize(words);
+        }
 
         uint64_t seed_m[16]{};
         for (int i = 0; i < 8; ++i) seed_m[i] = work->midstate[i];
@@ -821,6 +873,97 @@ extern "C" void omnihash_execute_cpu_batch(const OmniHashWorkPayload* work, Omni
             result->cpu_energy_uj = static_cast<uint64_t>(avg_w * secs * 1e6);
         }
 
+        double joules = static_cast<double>(result->cpu_energy_uj) / 1e6;
+        if (joules > 0.0 && done > 0) {
+            result->hashes_per_joule = static_cast<double>(done) / joules;
+            result->joules_per_terahash = (joules / static_cast<double>(done)) * 1e12;
+        }
+    }
+}
+
+extern "C" void omnihash_scrypt_kdf(
+    const uint8_t* pw,
+    uint32_t pw_len,
+    const uint8_t* salt,
+    uint32_t salt_len,
+    uint32_t n_cost,
+    uint32_t r_param,
+    uint32_t p_param,
+    uint8_t* out,
+    uint32_t dk_len
+) {
+    if (!out || dk_len == 0 || n_cost < 2 || r_param == 0 || p_param == 0) return;
+    omnihash::scrypt_generic_kdf(pw, pw_len, salt, salt_len, n_cost, r_param, p_param, out, dk_len);
+}
+
+extern "C" void omnihash_scrypt_ltc_header(const uint8_t header80[80], uint8_t out_hash32[32]) {
+    if (!header80 || !out_hash32) return;
+    thread_local std::vector<uint32_t> scratch(32768);
+    if (scratch.size() < 32768) scratch.resize(32768);
+    omnihash::scrypt_ltc_80(header80, scratch.data(), out_hash32);
+}
+
+extern "C" void omnihash_execute_cpu_scrypt_batch(
+    const uint8_t header80[80],
+    uint32_t start_nonce,
+    uint32_t max_nonces,
+    const uint32_t target_be[8],
+    uint32_t flags,
+    OmniHashResult* result
+) {
+    if (!header80 || !result) return;
+    std::memset(result, 0, sizeof(*result));
+    if (max_nonces == 0) {
+        result->error_code = -1;
+        std::snprintf(result->error_message, sizeof(result->error_message), "max_nonces must be > 0");
+        return;
+    }
+
+    const bool fast_bench = (flags & OMNI_WORK_FAST_BENCH) != 0;
+    OmniHashTelemetrySnapshot snap_start{};
+    if (!fast_bench) omnihash_get_telemetry(&snap_start);
+    auto t_start = std::chrono::steady_clock::now();
+
+    thread_local std::vector<uint32_t> scratch(32768);
+    if (scratch.size() < 32768) scratch.resize(32768);
+
+    uint8_t hdr[80];
+    std::memcpy(hdr, header80, 80);
+    uint8_t digest[32]{};
+    uint64_t done = 0;
+
+    result->ok = true;
+    std::snprintf(result->backend_used, sizeof(result->backend_used), "CPU Scrypt-1024-1-1");
+
+    for (uint32_t i = 0; i < max_nonces; ++i) {
+        uint32_t nonce = start_nonce + i;
+        omnihash::store_le32(hdr + 76, nonce);
+        omnihash::scrypt_ltc_80(hdr, scratch.data(), digest);
+        ++done;
+        if (target_be && omnihash::raw_le256_meets_target(digest, target_be)) {
+            result->target_found = true;
+            result->winning_nonce = nonce;
+            break;
+        }
+    }
+    std::memcpy(result->last_hash, digest, 32);
+
+    auto t_end = std::chrono::steady_clock::now();
+    uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count()
+    );
+    if (ns == 0) ns = 1;
+    double secs = static_cast<double>(ns) / 1e9;
+    result->hashes_completed = done;
+    result->elapsed_ns = ns;
+
+    if (!fast_bench) {
+        OmniHashTelemetrySnapshot snap_end{};
+        omnihash_get_telemetry(&snap_end);
+        double avg_w = 0.5 * (snap_start.cpu_power_watts + snap_end.cpu_power_watts);
+        if (avg_w < 6.0) avg_w = 6.0;
+        result->cpu_watts = avg_w;
+        result->cpu_energy_uj = static_cast<uint64_t>(avg_w * secs * 1e6);
         double joules = static_cast<double>(result->cpu_energy_uj) / 1e6;
         if (joules > 0.0 && done > 0) {
             result->hashes_per_joule = static_cast<double>(done) / joules;

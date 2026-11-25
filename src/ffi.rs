@@ -4,6 +4,7 @@ use std::os::raw::{c_char, c_void};
 pub const OMNI_ALGO_SHA256D: u32 = 0;
 pub const OMNI_ALGO_BLAKE2B: u32 = 1;
 pub const OMNI_ALGO_SCRATCHPAD: u32 = 2;
+pub const OMNI_ALGO_SCRYPT: u32 = 3;
 
 pub const OMNI_CPU_AUTO: u32 = 0;
 pub const OMNI_CPU_FORCE_SCALAR: u32 = 1;
@@ -12,6 +13,7 @@ pub const OMNI_CPU_FORCE_AVX2: u32 = 3;
 
 pub const OMNI_WORK_FAST_BENCH: u32 = 1 << 0;
 pub const OMNI_WORK_SKIP_LAST_HASH: u32 = 1 << 1;
+pub const OMNI_WORK_GPU_YIELD: u32 = 1 << 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -159,6 +161,18 @@ extern "C" {
     pub fn omnihash_pin_current_thread(logical_core_index: u32) -> bool;
     pub fn omnihash_sha256d_header_mode(header80: *const u8, cpu_mode: u32, out_hash32: *mut u8);
     pub fn omnihash_blake2b_block64(msg: *const u8, msg_len: u32, out_hash32: *mut u8);
+    pub fn omnihash_scrypt_kdf(
+        pw: *const u8,
+        pw_len: u32,
+        salt: *const u8,
+        salt_len: u32,
+        n_cost: u32,
+        r_param: u32,
+        p_param: u32,
+        out: *mut u8,
+        dk_len: u32,
+    );
+    pub fn omnihash_scrypt_ltc_header(header80: *const u8, out_hash32: *mut u8);
     pub fn omnihash_compute_midstate(
         chunk1_64: *const u8,
         out_midstate: *mut u32,
@@ -171,6 +185,23 @@ extern "C" {
     );
     pub fn omnihash_execute_gpu_batch(
         work: *const OmniHashWorkPayload,
+        result: *mut OmniHashResult,
+    ) -> bool;
+    pub fn omnihash_execute_cpu_scrypt_batch(
+        header80: *const u8,
+        start_nonce: u32,
+        max_nonces: u32,
+        target_be: *const u32,
+        flags: u32,
+        result: *mut OmniHashResult,
+    );
+    pub fn omnihash_execute_gpu_scrypt_batch(
+        header80: *const u8,
+        start_nonce: u32,
+        max_nonces: u32,
+        target_be: *const u32,
+        gpu_local_size: u32,
+        flags: u32,
         result: *mut OmniHashResult,
     ) -> bool;
     pub fn omnihash_tune_gpu(power_limit_watts: u32, out_clamped: *mut bool) -> bool;

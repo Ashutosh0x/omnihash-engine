@@ -14,7 +14,7 @@
 | **Ergo (ERG)** | `Autolykos2` | **NOT IMPLEMENTED** | **Blocked in 2026:** Current mainnet DAG size (`~4.1–4.4 GB`) exceeds GTX 1650 Ti 4 GiB usable VRAM under Windows |
 | **Ethereum Classic (ETC)** | `Etchash` | **NOT IMPLEMENTED / GATED** | **Blocked in 2026:** Current Etchash DAG (`~4.2 GB`) exceeds GTX 1650 Ti 4 GiB VRAM |
 | **Ravencoin (RVN)** | `KawPow` | **NOT IMPLEMENTED** | **Blocked on 4 GB Windows:** Late-2026 KawPow DAG (`>5 GB` in current mainnet epochs) exceeds 4 GiB VRAM |
-| **Litecoin (LTC)** | `Scrypt` | **NOT IMPLEMENTED** | Wallet address/payout validation supported (Module 17); Scrypt mining kernel not implemented |
+| **Litecoin (LTC)** | `Scrypt` | **IMPLEMENTED & VERIFIED (`CPU` & `OpenCL`)** | Consensus `RFC 7914` & Block #0 verified (`~16.2 kH/s` GPU + `~13.8 kH/s` CPU); non-competitive vs Scrypt ASICs (`MH/s`–`GH/s`) |
 
 > **Important Note on `arbiter.rs` Static DAG Display:** The static VRAM capacity table in `src/arbiter.rs` displays older reference sizes (`Autolykos2 ~2.7 GB`, `Etchash ~3.85 GB`, `KawPow ~4.05 GB`). Those sizes correspond to earlier chain epochs; as of November 2026, mainnet DAG growth has pushed Etchash, KawPow, and Autolykos2 past safe 4 GiB Windows DWM allocation thresholds (~3.7–3.8 GiB usable on a 4 GiB card). Updating DAG size lookups dynamically from live block height is recommended for future versions.
 

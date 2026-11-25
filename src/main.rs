@@ -20,7 +20,7 @@ impl Drop for HardwareGuard {
 
 fn print_banner() {
     println!("==================================================================");
-    println!("  OmniHash-Engine v0.3.0 | Zero-Fee C++20 / OpenCL / CUDA / Rust  ");
+    println!("  OmniHash-Engine v0.3.1 | Zero-Fee C++20 / OpenCL / CUDA / Rust  ");
     println!("  Production Telemetry, Verification & Stratum Platform           ");
     println!("==================================================================");
 }
@@ -29,11 +29,15 @@ fn print_usage() {
     println!("Usage: omnihash-engine <command> [options]\n");
     println!("Commands:");
     println!("  hardware (or info)    Inspect CPU ISA, RAM, NVML GPU, OpenCL, RAPL, & sensors");
-    println!("  verify                Consensus & differential verification (Rust vs Scalar vs AVX2 vs SHA-NI vs OpenCL + Blake2b)");
+    println!("  verify                Consensus & differential verification (SHA-256d 5-way + Blake2b + LTC Scrypt)");
     println!("  benchmark             Reproducible benchmark with barrier sync, median/stddev/min/max & power attribution");
     println!("                        [--seconds N] [--runs R] [--threads N] [--gpu] [--no-cpu]");
     println!("                        [--scalar|--avx2] [--local-size W] [--gpu-k K] [--gpu-batch N] [--adaptive]");
-    println!("                        [--algo sha256d|blake2b|scratchpad] [--gpu-power-limit W] [--kwh-cost USD] [--csv PATH]");
+    println!("                        [--algo sha256d|blake2b|scratchpad|scrypt] [--gpu-power-limit W] [--kwh-cost USD] [--csv PATH]");
+    println!("  ab-test               Interleaved A/B/A/B GPU work-group benchmark with 95% CI (default WG=32 vs WG=64)");
+    println!("                        [--seconds N] [--pairs P] [--wg-a 32] [--wg-b 64] [--threads T] [--csv PATH]");
+    println!("  stress-max            Concurrent full-system max stress (GPU BTC + CPU SHA-NI + LTC Scrypt + L3 MemHard)");
+    println!("                        [--seconds N] [--max-temp C] [--csv PATH]");
     println!(
         "  mep-sweep             Sweep CPU threads (1..12), GPU WG/K-stride & select PERFORMANCE/BALANCED/EFFICIENCY profiles"
     );
@@ -452,6 +456,115 @@ fn cmd_verify(info: &ffi::OmniHashHardwareInfo) -> Result<(), String> {
     }
     println!("    PASS: Blake2b-256 matches RFC 7693 vector.");
 
+    println!("[7] Official Vectors: RFC 7914 Scrypt & Litecoin (LTC) Genesis Block #0...");
+    let mut kdf_out = [0u8; 64];
+    unsafe {
+        ffi::omnihash_scrypt_kdf(
+            b"password".as_ptr(),
+            8,
+            b"NaCl".as_ptr(),
+            4,
+            1024,
+            8,
+            16,
+            kdf_out.as_mut_ptr(),
+            64,
+        );
+    }
+    let rfc_expected = "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640";
+    let kdf_hex = ffi::hex_encode(&kdf_out);
+    if kdf_hex != rfc_expected {
+        return Err(format!("RFC 7914 Scrypt KDF mismatch: {}", kdf_hex));
+    }
+    println!("    PASS: RFC 7914 Scrypt('password', 'NaCl', N=1024, r=8, p=16) matches.");
+
+    // Litecoin Genesis Block #0 (nTime=1317972665, nBits=0x1e0ffff0, nNonce=2084524493)
+    const LTC_GENESIS_NONCE: u32 = 2_084_524_493;
+    const LTC_BLOCK_HASH_EXPECTED: &str =
+        "12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2";
+    let mut ltc_merkle =
+        ffi::hex_decode("97ddfbbae6be97fd6cdf3e7ca13232a3afff2353e29badfab7f73011edd4ced9")?;
+    ltc_merkle.reverse();
+    let mut ltc_hdr = [0u8; 80];
+    ltc_hdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+    ltc_hdr[36..68].copy_from_slice(&ltc_merkle);
+    ltc_hdr[68..72].copy_from_slice(&1_317_972_665u32.to_le_bytes());
+    ltc_hdr[72..76].copy_from_slice(&0x1e0f_fff0u32.to_le_bytes());
+    ltc_hdr[76..80].copy_from_slice(&LTC_GENESIS_NONCE.to_le_bytes());
+
+    let ltc_sha256d_hex = ffi::hex_encode_reversed(&stratum::sha256d_bytes(&ltc_hdr));
+    if ltc_sha256d_hex != LTC_BLOCK_HASH_EXPECTED {
+        return Err(format!(
+            "Litecoin Genesis SHA-256d block hash mismatch: {} vs {}",
+            ltc_sha256d_hex, LTC_BLOCK_HASH_EXPECTED
+        ));
+    }
+
+    let mut ltc_digest = [0u8; 32];
+    unsafe {
+        ffi::omnihash_scrypt_ltc_header(ltc_hdr.as_ptr(), ltc_digest.as_mut_ptr());
+    }
+    let ltc_scrypt_hex = ffi::hex_encode_reversed(&ltc_digest);
+    println!("    LTC BlockId   : {}", ltc_sha256d_hex);
+    println!("    LTC ScryptPoW : {}", ltc_scrypt_hex);
+
+    let ltc_tgt = ffi::nbits_to_target_be(0x1e0f_fff0);
+    let mut cpu_sc_res = ffi::OmniHashResult::default();
+    unsafe {
+        ffi::omnihash_execute_cpu_scrypt_batch(
+            ltc_hdr.as_ptr(),
+            LTC_GENESIS_NONCE.wrapping_sub(5),
+            16,
+            ltc_tgt.as_ptr(),
+            0,
+            &mut cpu_sc_res,
+        );
+    }
+    if !cpu_sc_res.ok || !cpu_sc_res.target_found || cpu_sc_res.winning_nonce != LTC_GENESIS_NONCE {
+        return Err(format!(
+            "CPU Scrypt Litecoin Block #0 search failed (found={}, nonce={})",
+            cpu_sc_res.target_found, cpu_sc_res.winning_nonce
+        ));
+    }
+    if info.has_opencl_gpu {
+        let mut gpu_sc_res = ffi::OmniHashResult::default();
+        let ok = unsafe {
+            ffi::omnihash_execute_gpu_scrypt_batch(
+                ltc_hdr.as_ptr(),
+                LTC_GENESIS_NONCE.wrapping_sub(17),
+                64,
+                ltc_tgt.as_ptr(),
+                32,
+                0,
+                &mut gpu_sc_res,
+            )
+        };
+        if !ok
+            || !gpu_sc_res.ok
+            || !gpu_sc_res.target_found
+            || gpu_sc_res.winning_nonce != LTC_GENESIS_NONCE
+            || ffi::hex_encode_reversed(&gpu_sc_res.last_hash) != ltc_scrypt_hex
+        {
+            return Err(format!(
+                "OpenCL GPU Scrypt mismatch (ok={}, found={}, nonce={}, hash={} vs {})",
+                ok,
+                gpu_sc_res.target_found,
+                gpu_sc_res.winning_nonce,
+                ffi::hex_encode_reversed(&gpu_sc_res.last_hash),
+                ltc_scrypt_hex
+            ));
+        }
+        println!(
+            "    PASS: CPU + OpenCL GPU Scrypt agree & solved Litecoin Block #0 (nonce {}).",
+            LTC_GENESIS_NONCE
+        );
+    } else {
+        println!(
+            "    PASS: CPU Scrypt solved Litecoin Block #0 nonce {} (OpenCL GPU skipped).",
+            LTC_GENESIS_NONCE
+        );
+    }
+
     println!("\nALL CRYPTOGRAPHIC & DIFFERENTIAL CONSENSUS TESTS PASSED.");
     Ok(())
 }
@@ -693,9 +806,9 @@ fn main() {
             let mut use_cpu = true;
             let mut use_gpu = false;
             let mut cpu_mode = ffi::OMNI_CPU_AUTO;
-            let mut gpu_local_size = 64u32;
+            let mut gpu_local_size = 32u32;
             let mut gpu_stride_k = 1u32;
-            let mut gpu_batch = 33_554_432u32;
+            let mut gpu_batch = 0u32;
             let mut adaptive = false;
             let mut algo = ffi::OMNI_ALGO_SHA256D;
             let mut csv_path: Option<String> = None;
@@ -749,6 +862,7 @@ fn main() {
                         algo = match args[i + 1].as_str() {
                             "blake2b" => ffi::OMNI_ALGO_BLAKE2B,
                             "scratchpad" => ffi::OMNI_ALGO_SCRATCHPAD,
+                            "scrypt" | "ltc" => ffi::OMNI_ALGO_SCRYPT,
                             _ => ffi::OMNI_ALGO_SHA256D,
                         };
                         i += 1;
@@ -932,6 +1046,83 @@ fn main() {
         }
         "wallet" => {
             wallet::handle_wallet_command(&args, &info);
+        }
+        "ab-test" => {
+            let mut seconds = 15u64;
+            let mut pairs = 3usize;
+            let mut wg_a = 32u32;
+            let mut wg_b = 64u32;
+            let mut threads = 0usize;
+            let mut csv_path: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seconds" if i + 1 < args.len() => {
+                        seconds = args[i + 1].parse().unwrap_or(15);
+                        i += 1;
+                    }
+                    "--pairs" if i + 1 < args.len() => {
+                        pairs = args[i + 1].parse().unwrap_or(3).max(2);
+                        i += 1;
+                    }
+                    "--wg-a" if i + 1 < args.len() => {
+                        wg_a = args[i + 1].parse().unwrap_or(32);
+                        i += 1;
+                    }
+                    "--wg-b" if i + 1 < args.len() => {
+                        wg_b = args[i + 1].parse().unwrap_or(64);
+                        i += 1;
+                    }
+                    "--threads" if i + 1 < args.len() => {
+                        threads = args[i + 1].parse().unwrap_or(0);
+                        i += 1;
+                    }
+                    "--csv" if i + 1 < args.len() => {
+                        csv_path = Some(args[i + 1].clone());
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            mep::run_interleaved_ab_wg_test(
+                &info,
+                &cfg,
+                wg_a,
+                wg_b,
+                seconds,
+                pairs,
+                threads,
+                csv_path.as_deref(),
+            );
+        }
+        "stress-max" => {
+            let mut seconds = 60u64;
+            let mut csv_path: Option<String> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seconds" if i + 1 < args.len() => {
+                        seconds = args[i + 1].parse().unwrap_or(60);
+                        i += 1;
+                    }
+                    "--max-temp" if i + 1 < args.len() => {
+                        cfg.max_gpu_temp_c = args[i + 1].parse().unwrap_or(cfg.max_gpu_temp_c);
+                        i += 1;
+                    }
+                    "--csv" if i + 1 < args.len() => {
+                        csv_path = Some(args[i + 1].clone());
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if let Err(e) = cfg.validate() {
+                eprintln!("[ERROR] {}", e);
+                std::process::exit(1);
+            }
+            mep::run_concurrent_max_stress(&info, &cfg, seconds, csv_path.as_deref());
         }
         _ => print_usage(),
     }
@@ -1297,5 +1488,64 @@ mod tests {
 
         // Bad TXID lookup format rejected cleanly
         assert!(wallet::lookup_btc_tx_online("not_a_txid", wallet::NetworkEnv::Mainnet).is_err());
+    }
+
+    #[test]
+    fn test_adversarial_json_and_stratum_parser_fuzzing() {
+        // Deterministic PRNG adversarial fuzz across Stratum & Wallet validators (no panics permitted)
+        let mut seed = 0x517cc1b7_27220a95u64;
+        let corpus = [
+            "",
+            "{",
+            "\"\"",
+            "[][][",
+            r#"{"id":null,"method":"mining.notify","params":[]}"#,
+            r#"{"id":1,"result":[[], "", 999999999999999999999]}"#,
+            r#"{"method":"mining.set_difficulty","params":[NaN]}"#,
+            r#"{"method":"mining.set_difficulty","params":[-1e308]}"#,
+            r#"{"method":"mining.set_extranonce","params":["zzzz",0]}"#,
+            r#"{"method":"mining.notify","params":["id","00","","",[], "20000000","1d00ffff","65000000",true]}"#,
+            "\x00\x01\x7f\"\\\"[[{{}}}}",
+        ];
+        for s in corpus {
+            let _ = stratum::parse_subscribe_response(s);
+            let _ = stratum::parse_set_extranonce(s);
+            let _ = stratum::parse_set_difficulty(s);
+            let _ = stratum::parse_notify_line(s);
+            let _ = stratum::extract_json_id(s);
+            let _ = stratum::extract_json_strings(s);
+            let _ = wallet::detect_secret_material(s);
+            for net in [
+                wallet::NetworkKind::Bitcoin,
+                wallet::NetworkKind::Monero,
+                wallet::NetworkKind::Ergo,
+                wallet::NetworkKind::Litecoin,
+                wallet::NetworkKind::EthereumClassic,
+            ] {
+                let _ = wallet::validate_address(s, net, wallet::NetworkEnv::Mainnet, None);
+            }
+        }
+        // 500 mutated binary/JSON strings
+        let mut buf = [0u8; 96];
+        for step in 0..500u64 {
+            for b in &mut buf {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407 ^ step);
+                let choices = b"\":[]{},-0123456789abcdefmining.notifyTRUE\n ";
+                *b = choices[(seed as usize) % choices.len()];
+            }
+            let s = String::from_utf8_lossy(&buf);
+            let _ = stratum::parse_subscribe_response(&s);
+            let _ = stratum::parse_set_extranonce(&s);
+            let _ = stratum::parse_set_difficulty(&s);
+            let _ = stratum::parse_notify_line(&s);
+            let _ = wallet::validate_address(
+                &s,
+                wallet::NetworkKind::Bitcoin,
+                wallet::NetworkEnv::Mainnet,
+                None,
+            );
+        }
     }
 }

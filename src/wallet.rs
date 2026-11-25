@@ -167,10 +167,13 @@ pub fn evaluate_network_mining_support(
         },
         NetworkKind::Litecoin => HardwareMiningSupport {
             network,
-            miner_implemented: false,
+            miner_implemented: true,
             hardware_verified: true,
-            enabled_for_mining: false,
-            summary: "NOT IMPLEMENTED (Scrypt PoW missing; wallet validation only)".to_string(),
+            enabled_for_mining: true,
+            summary: format!(
+                "VERIFIED (Scrypt-1024-1-1 PoW implemented on CPU + OpenCL GPU={})",
+                hw.has_opencl_gpu
+            ),
         },
         NetworkKind::EthereumClassic => {
             // EtcHash DAG in late 2026 exceeds 3.85–4.1 GiB; GTX 1650 Ti 4096 MiB fails fit check,

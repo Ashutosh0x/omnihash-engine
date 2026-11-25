@@ -5,6 +5,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -61,6 +62,7 @@ using fn_clSetKernelArg            = cl_int (CL_API_CALL*)(cl_kernel, cl_uint, s
 using fn_clEnqueueNDRangeKernel    = cl_int (CL_API_CALL*)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*, const size_t*, cl_uint, const void*, void*);
 using fn_clEnqueueReadBuffer       = cl_int (CL_API_CALL*)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, void*, cl_uint, const void*, void*);
 using fn_clEnqueueWriteBuffer      = cl_int (CL_API_CALL*)(cl_command_queue, cl_mem, cl_uint, size_t, size_t, const void*, cl_uint, const void*, void*);
+using fn_clFlush                   = cl_int (CL_API_CALL*)(cl_command_queue);
 using fn_clFinish                  = cl_int (CL_API_CALL*)(cl_command_queue);
 using fn_clReleaseMemObject        = cl_int (CL_API_CALL*)(cl_mem);
 using fn_clReleaseKernel           = cl_int (CL_API_CALL*)(cl_kernel);
@@ -81,13 +83,17 @@ struct OpenCLState {
     cl_program prog = nullptr;
     cl_kernel kern_sha256d = nullptr;
     cl_kernel kern_blake2b = nullptr;
+    cl_kernel kern_scrypt = nullptr;
 
     // Consolidated persistent device buffers to minimize PCIe transfers & allocations
-    // d_params packs 19 uints: [midstate(8), tail(3), target_be(8)] = 76 bytes
-    // d_res    packs  2 uints: [found_flag, winning_nonce]          =  8 bytes
+    // d_params packs up to 29 uints (SHA256d) or 28 uints (Scrypt hdr+target)
+    // d_res    packs  2 uints: [found_flag, winning_nonce]
     cl_mem d_params = nullptr;
     cl_mem d_res    = nullptr;
     cl_mem d_last   = nullptr;
+    cl_mem d_scrypt_v = nullptr;
+    uint32_t scrypt_v_items = 0;
+    double avg_sha256d_us = 0.0;
 
     char device_name[64]{};
     cl_uint compute_units = 0;
@@ -111,6 +117,7 @@ struct OpenCLState {
     fn_clEnqueueNDRangeKernel pEnqueueND = nullptr;
     fn_clEnqueueReadBuffer pReadBuf = nullptr;
     fn_clEnqueueWriteBuffer pWriteBuf = nullptr;
+    fn_clFlush pFlush = nullptr;
     fn_clFinish pFinish = nullptr;
     fn_clReleaseMemObject pRelMem = nullptr;
     fn_clReleaseKernel pRelKern = nullptr;
@@ -451,11 +458,161 @@ __kernel void blake2b_gpu_kernel(
 }
 )CLC";
 
+const char* OMNIHASH_CL_SCRYPT = R"CLC(
+__constant uint SC_K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+inline void sc_sha256_init(uint s[8]) {
+    s[0]=0x6a09e667u; s[1]=0xbb67ae85u; s[2]=0x3c6ef372u; s[3]=0xa54ff53au;
+    s[4]=0x510e527fu; s[5]=0x9b05688cu; s[6]=0x1f83d9abu; s[7]=0x5be0cd19u;
+}
+
+inline void sc_sha256_block(uint s[8], const uint w_in[16]) {
+    uint w[16];
+    for (int i = 0; i < 16; ++i) w[i] = w_in[i];
+    uint a=s[0], b=s[1], c=s[2], d=s[3], e=s[4], f=s[5], g=s[6], h=s[7];
+    for (int t = 0; t < 64; ++t) {
+        int idx = t & 15;
+        if (t >= 16) {
+            uint w1 = w[(idx + 1) & 15], w9 = w[(idx + 9) & 15], w14 = w[(idx + 14) & 15];
+            w[idx] = w[idx] + (rotate(w1,25u)^rotate(w1,14u)^(w1>>3)) + w9 + (rotate(w14,15u)^rotate(w14,13u)^(w14>>10));
+        }
+        RND(a, b, c, d, e, f, g, h, w[idx], SC_K[t]);
+        uint tmp = h; h=g; g=f; f=e; e=d; d=c; c=b; b=a; a=tmp;
+    }
+    s[0]+=a; s[1]+=b; s[2]+=c; s[3]+=d; s[4]+=e; s[5]+=f; s[6]+=g; s[7]+=h;
+}
+
+inline void sc_salsa8(uint B[16]) {
+    uint x[16];
+    for (int i = 0; i < 16; ++i) x[i] = B[i];
+    for (int r = 0; r < 4; ++r) {
+        x[ 4] ^= rotate(x[ 0]+x[12],  7u); x[ 8] ^= rotate(x[ 4]+x[ 0],  9u); x[12] ^= rotate(x[ 8]+x[ 4], 13u); x[ 0] ^= rotate(x[12]+x[ 8], 18u);
+        x[ 9] ^= rotate(x[ 5]+x[ 1],  7u); x[13] ^= rotate(x[ 9]+x[ 5],  9u); x[ 1] ^= rotate(x[13]+x[ 9], 13u); x[ 5] ^= rotate(x[ 1]+x[13], 18u);
+        x[14] ^= rotate(x[10]+x[ 6],  7u); x[ 2] ^= rotate(x[14]+x[10],  9u); x[ 6] ^= rotate(x[ 2]+x[14], 13u); x[10] ^= rotate(x[ 6]+x[ 2], 18u);
+        x[ 3] ^= rotate(x[15]+x[11],  7u); x[ 7] ^= rotate(x[ 3]+x[15],  9u); x[11] ^= rotate(x[ 7]+x[ 3], 13u); x[15] ^= rotate(x[11]+x[ 7], 18u);
+        x[ 1] ^= rotate(x[ 0]+x[ 3],  7u); x[ 2] ^= rotate(x[ 1]+x[ 0],  9u); x[ 3] ^= rotate(x[ 2]+x[ 1], 13u); x[ 0] ^= rotate(x[ 3]+x[ 2], 18u);
+        x[ 6] ^= rotate(x[ 5]+x[ 4],  7u); x[ 7] ^= rotate(x[ 6]+x[ 5],  9u); x[ 4] ^= rotate(x[ 7]+x[ 6], 13u); x[ 5] ^= rotate(x[ 4]+x[ 7], 18u);
+        x[11] ^= rotate(x[10]+x[ 9],  7u); x[ 8] ^= rotate(x[11]+x[10],  9u); x[ 9] ^= rotate(x[ 8]+x[11], 13u); x[10] ^= rotate(x[ 9]+x[ 8], 18u);
+        x[12] ^= rotate(x[15]+x[14],  7u); x[13] ^= rotate(x[12]+x[15],  9u); x[14] ^= rotate(x[13]+x[12], 13u); x[15] ^= rotate(x[14]+x[13], 18u);
+    }
+    for (int i = 0; i < 16; ++i) B[i] += x[i];
+}
+
+__kernel void scrypt_ltc_gpu_kernel(
+    __constant const uint* hdr_target,
+    const uint start_nonce,
+    const uint chunk_nonces,
+    const uint v_stride_slots,
+    const uint write_last_hash,
+    __global uint* V_pool,
+    __global uint* out_res,
+    __global uint* out_last_state
+) {
+    uint gid = get_global_id(0);
+    if (gid >= chunk_nonces) return;
+    uint nonce = start_nonce + gid;
+
+    uint hdr_be[20];
+    for (int i = 0; i < 19; ++i) hdr_be[i] = bswap32(hdr_target[i]);
+    hdr_be[19] = bswap32(nonce);
+
+    // Key derivation: K_32 = SHA256(header80) because key_len=80 > 64
+    uint ks[8]; sc_sha256_init(ks);
+    sc_sha256_block(ks, hdr_be);
+    uint b2[16];
+    for (int i=0;i<4;++i) b2[i] = hdr_be[16+i];
+    b2[4]=0x80000000u; for (int i=5;i<15;++i) b2[i]=0u; b2[15]=0x00000280u;
+    sc_sha256_block(ks, b2);
+
+    uint ipad[16], opad[16];
+    for (int i=0;i<8;++i) { ipad[i]=ks[i]^0x36363636u; opad[i]=ks[i]^0x5c5c5c5cu; }
+    for (int i=8;i<16;++i) { ipad[i]=0x36363636u; opad[i]=0x5c5c5c5cu; }
+    uint imid[8], omid[8];
+    sc_sha256_init(imid); sc_sha256_block(imid, ipad);
+    sc_sha256_init(omid); sc_sha256_block(omid, opad);
+
+    uint B[32];
+    for (uint bi = 1u; bi <= 4u; ++bi) {
+        uint sin[8]; for (int k=0;k<8;++k) sin[k]=imid[k];
+        sc_sha256_block(sin, hdr_be);
+        uint tail[16];
+        for (int k=0;k<4;++k) tail[k]=hdr_be[16+k];
+        tail[4]=bi; tail[5]=0x80000000u; for (int k=6;k<15;++k) tail[k]=0u; tail[15]=0x000004A0u;
+        sc_sha256_block(sin, tail);
+
+        uint sout[8]; for (int k=0;k<8;++k) sout[k]=omid[k];
+        uint ob[16]; for (int k=0;k<8;++k) ob[k]=sin[k];
+        ob[8]=0x80000000u; for (int k=9;k<15;++k) ob[k]=0u; ob[15]=0x00000300u;
+        sc_sha256_block(sout, ob);
+        for (int k=0;k<8;++k) B[(bi - 1u) * 8u + (uint)k] = bswap32(sout[k]);
+    }
+
+    uint X[16], Y[32];
+    for (uint step = 0u; step < 1024u; ++step) {
+        uint base_off = (step << 5);
+        for (uint k=0u; k<32u; ++k) V_pool[(base_off + k) * v_stride_slots + gid] = B[k];
+        for (int k=0;k<16;++k) X[k] = B[16+k] ^ B[k];
+        sc_salsa8(X); for (int k=0;k<16;++k) Y[k]=X[k];
+        for (int k=0;k<16;++k) X[k] ^= B[16+k];
+        sc_salsa8(X); for (int k=0;k<16;++k) Y[16+k]=X[k];
+        for (int k=0;k<32;++k) B[k]=Y[k];
+    }
+    for (uint step = 0u; step < 1024u; ++step) {
+        uint j = B[16] & 1023u;
+        uint base_off = (j << 5);
+        for (uint k=0u; k<32u; ++k) B[k] ^= V_pool[(base_off + k) * v_stride_slots + gid];
+        for (int k=0;k<16;++k) X[k] = B[16+k] ^ B[k];
+        sc_salsa8(X); for (int k=0;k<16;++k) Y[k]=X[k];
+        for (int k=0;k<16;++k) X[k] ^= B[16+k];
+        sc_salsa8(X); for (int k=0;k<16;++k) Y[16+k]=X[k];
+        for (int k=0;k<32;++k) B[k]=Y[k];
+    }
+
+    uint sin[8]; for (int k=0;k<8;++k) sin[k]=imid[k];
+    uint blk[16];
+    for (int k=0;k<16;++k) blk[k]=bswap32(B[k]);
+    sc_sha256_block(sin, blk);
+    for (int k=0;k<16;++k) blk[k]=bswap32(B[16+k]);
+    sc_sha256_block(sin, blk);
+    blk[0]=1u; blk[1]=0x80000000u; for (int k=2;k<15;++k) blk[k]=0u; blk[15]=0x00000620u;
+    sc_sha256_block(sin, blk);
+
+    uint sout[8]; for (int k=0;k<8;++k) sout[k]=omid[k];
+    for (int k=0;k<8;++k) blk[k]=sin[k];
+    blk[8]=0x80000000u; for (int k=9;k<15;++k) blk[k]=0u; blk[15]=0x00000300u;
+    sc_sha256_block(sout, blk);
+
+    bool meets = true;
+    for (int i = 0; i < 8; ++i) {
+        uint hw = bswap32(sout[7 - i]);
+        uint tw = hdr_target[20 + i];
+        if (hw < tw) { meets = true; break; }
+        if (hw > tw) { meets = false; break; }
+    }
+    if (meets && atomic_cmpxchg(&out_res[0], 0u, 1u) == 0u) {
+        out_res[1] = nonce;
+        for (int k=0;k<8;++k) out_last_state[k] = sout[k];
+    } else if (write_last_hash && gid == chunk_nonces - 1u && out_res[0] == 0u) {
+        for (int k=0;k<8;++k) out_last_state[k] = sout[k];
+    }
+}
+)CLC";
+
 void release_persistent_buffers() {
     if (!g_cl.pRelMem) return;
     if (g_cl.d_params) { g_cl.pRelMem(g_cl.d_params); g_cl.d_params = nullptr; }
     if (g_cl.d_res)    { g_cl.pRelMem(g_cl.d_res);    g_cl.d_res    = nullptr; }
     if (g_cl.d_last)   { g_cl.pRelMem(g_cl.d_last);   g_cl.d_last   = nullptr; }
+    if (g_cl.d_scrypt_v) { g_cl.pRelMem(g_cl.d_scrypt_v); g_cl.d_scrypt_v = nullptr; g_cl.scrypt_v_items = 0; }
 }
 
 bool ensure_persistent_buffers() {
@@ -530,6 +687,7 @@ bool omnihash_probe_opencl(OmniHashHardwareInfo* info) {
     g_cl.pEnqueueND     = load_cl_sym<fn_clEnqueueNDRangeKernel>(lib, "clEnqueueNDRangeKernel");
     g_cl.pReadBuf       = load_cl_sym<fn_clEnqueueReadBuffer>(lib, "clEnqueueReadBuffer");
     g_cl.pWriteBuf      = load_cl_sym<fn_clEnqueueWriteBuffer>(lib, "clEnqueueWriteBuffer");
+    g_cl.pFlush         = load_cl_sym<fn_clFlush>(lib, "clFlush");
     g_cl.pFinish        = load_cl_sym<fn_clFinish>(lib, "clFinish");
     g_cl.pRelMem        = load_cl_sym<fn_clReleaseMemObject>(lib, "clReleaseMemObject");
     g_cl.pRelKern       = load_cl_sym<fn_clReleaseKernel>(lib, "clReleaseKernel");
@@ -605,13 +763,14 @@ bool omnihash_probe_opencl(OmniHashHardwareInfo* info) {
     g_cl.queue = g_cl.pCreateQueue(g_cl.ctx, g_cl.device, 0, &err);
     if (!g_cl.queue || err != CL_SUCCESS) return false;
 
-    const char* cl_sources[3] = { OMNIHASH_CL_SHA256D_A, OMNIHASH_CL_SHA256D_B, OMNIHASH_CL_BLAKE2B };
-    const size_t cl_lengths[3] = {
+    const char* cl_sources[4] = { OMNIHASH_CL_SHA256D_A, OMNIHASH_CL_SHA256D_B, OMNIHASH_CL_BLAKE2B, OMNIHASH_CL_SCRYPT };
+    const size_t cl_lengths[4] = {
         std::strlen(OMNIHASH_CL_SHA256D_A),
         std::strlen(OMNIHASH_CL_SHA256D_B),
-        std::strlen(OMNIHASH_CL_BLAKE2B)
+        std::strlen(OMNIHASH_CL_BLAKE2B),
+        std::strlen(OMNIHASH_CL_SCRYPT)
     };
-    g_cl.prog = g_cl.pCreateProg(g_cl.ctx, 3, cl_sources, cl_lengths, &err);
+    g_cl.prog = g_cl.pCreateProg(g_cl.ctx, 4, cl_sources, cl_lengths, &err);
     if (!g_cl.prog || err != CL_SUCCESS) return false;
 
     if (g_cl.pBuildProg(g_cl.prog, 1, &g_cl.device, "-cl-mad-enable", nullptr, nullptr) != CL_SUCCESS) {
@@ -620,6 +779,7 @@ bool omnihash_probe_opencl(OmniHashHardwareInfo* info) {
 
     g_cl.kern_sha256d = g_cl.pCreateKernel(g_cl.prog, "sha256d_gpu_kernel", &err);
     g_cl.kern_blake2b = g_cl.pCreateKernel(g_cl.prog, "blake2b_gpu_kernel", &err);
+    g_cl.kern_scrypt  = g_cl.pCreateKernel(g_cl.prog, "scrypt_ltc_gpu_kernel", &err);
     if (!g_cl.kern_sha256d || !ensure_persistent_buffers()) return false;
 
     g_cl.max_wg_size = best_max_wg;
@@ -656,6 +816,11 @@ void omnihash_shutdown_opencl() {
     release_persistent_buffers();
     if (g_cl.kern_sha256d && g_cl.pRelKern) g_cl.pRelKern(g_cl.kern_sha256d);
     if (g_cl.kern_blake2b && g_cl.pRelKern) g_cl.pRelKern(g_cl.kern_blake2b);
+    if (g_cl.kern_scrypt  && g_cl.pRelKern) g_cl.pRelKern(g_cl.kern_scrypt);
+    g_cl.kern_sha256d = nullptr;
+    g_cl.kern_blake2b = nullptr;
+    g_cl.kern_scrypt = nullptr;
+    g_cl.avg_sha256d_us = 0.0;
     if (g_cl.prog && g_cl.pRelProg) g_cl.pRelProg(g_cl.prog);
     if (g_cl.queue && g_cl.pRelQueue) g_cl.pRelQueue(g_cl.queue);
     if (g_cl.ctx && g_cl.pRelCtx) g_cl.pRelCtx(g_cl.ctx);
@@ -746,7 +911,7 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
         return false;
     }
 
-    size_t req_wg = work->gpu_local_size > 0 ? static_cast<size_t>(work->gpu_local_size) : 64u;
+    size_t req_wg = work->gpu_local_size > 0 ? static_cast<size_t>(work->gpu_local_size) : (g_cl.pref_wg_mult <= 32 ? 32u : 64u);
     size_t cap_wg = g_cl.kern_wg_size > 0 ? g_cl.kern_wg_size : 256u;
     if (req_wg > cap_wg) req_wg = cap_wg;
     if (req_wg < 32u) req_wg = 32u;
@@ -754,6 +919,7 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
 
     cl_uint stride_k = work->gpu_stride_k > 0 ? work->gpu_stride_k : 1u;
     cl_uint write_last = skip_last ? 0u : 1u;
+    const bool gpu_yield = (work->flags & OMNI_WORK_GPU_YIELD) != 0;
 
     if (work->algorithm == OMNI_ALGO_BLAKE2B && g_cl.kern_blake2b) {
         size_t global_sz = ((work->max_nonces + local_sz - 1) / local_sz) * local_sz;
@@ -765,6 +931,7 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
         err |= g_cl.pSetArg(g_cl.kern_blake2b, 4, sizeof(cl_mem), &g_cl.d_res);
         err |= g_cl.pSetArg(g_cl.kern_blake2b, 5, sizeof(cl_mem), &g_cl.d_last);
         err |= g_cl.pEnqueueND(g_cl.queue, g_cl.kern_blake2b, 1, nullptr, &global_sz, &local_sz, 0, nullptr, nullptr);
+        err |= g_cl.pFinish(g_cl.queue);
     } else {
         size_t num_threads = (static_cast<size_t>(work->max_nonces) + stride_k - 1) / stride_k;
         size_t global_sz = ((num_threads + local_sz - 1) / local_sz) * local_sz;
@@ -777,9 +944,19 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
         err |= g_cl.pSetArg(g_cl.kern_sha256d, 5, sizeof(cl_mem), &g_cl.d_res);
         err |= g_cl.pSetArg(g_cl.kern_sha256d, 6, sizeof(cl_mem), &g_cl.d_last);
         err |= g_cl.pEnqueueND(g_cl.queue, g_cl.kern_sha256d, 1, nullptr, &global_sz, &local_sz, 0, nullptr, nullptr);
+
+        // Adaptive sleep before blocking clFinish prevents NVIDIA driver 100% CPU core spin-wait
+        if (gpu_yield && g_cl.pFlush && g_cl.avg_sha256d_us > 6000.0) {
+            err |= g_cl.pFlush(g_cl.queue);
+            double sleep_us = g_cl.avg_sha256d_us * 0.65;
+            if (sleep_us > 42000.0) sleep_us = 42000.0;
+            if (sleep_us >= 2000.0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(sleep_us)));
+            }
+        }
+        err |= g_cl.pFinish(g_cl.queue);
     }
 
-    err |= g_cl.pFinish(g_cl.queue);
     if (err != CL_SUCCESS) {
         result->error_code = err;
         std::snprintf(result->error_message, sizeof(result->error_message), "OpenCL kernel execution error (%d)", err);
@@ -787,6 +964,14 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
     }
 
     auto t_end = std::chrono::steady_clock::now();
+    if (work->algorithm == OMNI_ALGO_SHA256D && work->max_nonces >= 1000000u) {
+        double meas_us = static_cast<double>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_start).count()
+        );
+        g_cl.avg_sha256d_us = (g_cl.avg_sha256d_us <= 0.0)
+            ? meas_us
+            : (0.8 * g_cl.avg_sha256d_us + 0.2 * meas_us);
+    }
 
     cl_uint h_res[2] = { 0u, 0u };
     err |= g_cl.pReadBuf(g_cl.queue, g_cl.d_res, 1, 0, sizeof(h_res), h_res, 0, nullptr, nullptr);
@@ -846,5 +1031,160 @@ extern "C" bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, Omni
         }
     }
 
+    return true;
+}
+
+extern "C" bool omnihash_execute_gpu_scrypt_batch(
+    const uint8_t header80[80],
+    uint32_t start_nonce,
+    uint32_t max_nonces,
+    const uint32_t target_be[8],
+    uint32_t gpu_local_size,
+    uint32_t flags,
+    OmniHashResult* result
+) {
+    if (!header80 || !result) return false;
+    std::memset(result, 0, sizeof(*result));
+    if (max_nonces == 0) {
+        result->error_code = -1;
+        std::snprintf(result->error_message, sizeof(result->error_message), "max_nonces must be > 0");
+        return false;
+    }
+    if (!g_cl.ready && !omnihash_probe_opencl(nullptr)) {
+        result->error_code = -3;
+        std::snprintf(result->error_message, sizeof(result->error_message), "No OpenCL GPU runtime available");
+        return false;
+    }
+    if (!g_cl.kern_scrypt) {
+        result->error_code = -5;
+        std::snprintf(result->error_message, sizeof(result->error_message), "OpenCL Scrypt kernel unavailable");
+        return false;
+    }
+
+    const bool fast_bench = (flags & OMNI_WORK_FAST_BENCH) != 0;
+    const bool skip_last  = (flags & OMNI_WORK_SKIP_LAST_HASH) != 0;
+
+    std::lock_guard<std::mutex> lock(g_cl_mutex);
+    if (!ensure_persistent_buffers()) return false;
+
+    const uint32_t max_slots = 4096u; // 4096 * 128 KiB = 512 MiB VRAM (safely within GTX 1650 Ti 1023 MiB MaxAlloc)
+    if (!g_cl.d_scrypt_v || g_cl.scrypt_v_items != max_slots) {
+        if (g_cl.d_scrypt_v && g_cl.pRelMem) {
+            g_cl.pRelMem(g_cl.d_scrypt_v);
+            g_cl.d_scrypt_v = nullptr;
+        }
+        cl_int berr = 0;
+        const size_t bytes_needed = static_cast<size_t>(max_slots) * 1024u * 32u * sizeof(uint32_t);
+        g_cl.d_scrypt_v = g_cl.pCreateBuf(g_cl.ctx, CL_MEM_READ_WRITE, bytes_needed, nullptr, &berr);
+        if (!g_cl.d_scrypt_v || berr != CL_SUCCESS) {
+            result->error_code = berr;
+            std::snprintf(result->error_message, sizeof(result->error_message), "Scrypt VRAM scratchpad alloc failed (%d)", berr);
+            return false;
+        }
+        g_cl.scrypt_v_items = max_slots;
+    }
+
+    OmniHashTelemetrySnapshot snap_start{};
+    if (!fast_bench) omnihash_get_telemetry(&snap_start);
+    auto t_start = std::chrono::steady_clock::now();
+
+    uint32_t hdr_target[28]{};
+    for (int i = 0; i < 20; ++i) {
+        const uint8_t* p = header80 + static_cast<size_t>(i) * 4u;
+        hdr_target[i] = static_cast<uint32_t>(p[0]) |
+                        (static_cast<uint32_t>(p[1]) << 8) |
+                        (static_cast<uint32_t>(p[2]) << 16) |
+                        (static_cast<uint32_t>(p[3]) << 24);
+    }
+    if (target_be) {
+        for (int i = 0; i < 8; ++i) hdr_target[20 + i] = target_be[i];
+    }
+
+    cl_uint zero_res[2] = { 0u, 0u };
+    cl_int err = CL_SUCCESS;
+    err |= g_cl.pWriteBuf(g_cl.queue, g_cl.d_params, 0, 0, sizeof(hdr_target), hdr_target, 0, nullptr, nullptr);
+    err |= g_cl.pWriteBuf(g_cl.queue, g_cl.d_res,    0, 0, sizeof(zero_res),   zero_res,   0, nullptr, nullptr);
+    if (err != CL_SUCCESS) return false;
+
+    size_t local_sz = gpu_local_size > 0 ? static_cast<size_t>(gpu_local_size) : 32u;
+    if (local_sz < 32u) local_sz = 32u;
+    if (local_sz > 256u) local_sz = 256u;
+
+    uint32_t remaining = max_nonces;
+    uint32_t cur_nonce = start_nonce;
+    uint64_t done = 0;
+    cl_uint h_res[2] = { 0u, 0u };
+    cl_uint write_last = skip_last ? 0u : 1u;
+
+    while (remaining > 0) {
+        uint32_t chunk = remaining < max_slots ? remaining : max_slots;
+        size_t global_sz = ((static_cast<size_t>(chunk) + local_sz - 1u) / local_sz) * local_sz;
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 0, sizeof(cl_mem), &g_cl.d_params);
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 1, sizeof(uint32_t), &cur_nonce);
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 2, sizeof(uint32_t), &chunk);
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 3, sizeof(uint32_t), &max_slots);
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 4, sizeof(uint32_t), &write_last);
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 5, sizeof(cl_mem), &g_cl.d_scrypt_v);
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 6, sizeof(cl_mem), &g_cl.d_res);
+        err |= g_cl.pSetArg(g_cl.kern_scrypt, 7, sizeof(cl_mem), &g_cl.d_last);
+        err |= g_cl.pEnqueueND(g_cl.queue, g_cl.kern_scrypt, 1, nullptr, &global_sz, &local_sz, 0, nullptr, nullptr);
+        err |= g_cl.pFinish(g_cl.queue);
+        err |= g_cl.pReadBuf(g_cl.queue, g_cl.d_res, 1, 0, sizeof(h_res), h_res, 0, nullptr, nullptr);
+        if (err != CL_SUCCESS) {
+            result->error_code = err;
+            std::snprintf(result->error_message, sizeof(result->error_message), "OpenCL Scrypt kernel error (%d)", err);
+            return false;
+        }
+        done += chunk;
+        if (h_res[0] != 0u) break;
+        cur_nonce += chunk;
+        remaining -= chunk;
+    }
+
+    uint32_t last_state[8]{};
+    if (!skip_last || h_res[0] != 0u) {
+        err |= g_cl.pReadBuf(g_cl.queue, g_cl.d_last, 1, 0, sizeof(last_state), last_state, 0, nullptr, nullptr);
+    }
+
+    auto t_end = std::chrono::steady_clock::now();
+    uint64_t ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start).count()
+    );
+    if (ns == 0) ns = 1;
+    double secs = static_cast<double>(ns) / 1e9;
+
+    result->ok = true;
+    std::snprintf(result->backend_used, sizeof(result->backend_used), "GPU OpenCL Scrypt-1024");
+    result->target_found = (h_res[0] != 0u);
+    result->winning_nonce = h_res[1];
+    result->hashes_completed = done;
+    result->elapsed_ns = ns;
+
+    if (!skip_last || result->target_found) {
+        for (int i = 0; i < 8; ++i) {
+            uint32_t v = last_state[i];
+            result->last_hash[i * 4 + 0] = static_cast<uint8_t>((v >> 24) & 0xffu);
+            result->last_hash[i * 4 + 1] = static_cast<uint8_t>((v >> 16) & 0xffu);
+            result->last_hash[i * 4 + 2] = static_cast<uint8_t>((v >> 8)  & 0xffu);
+            result->last_hash[i * 4 + 3] = static_cast<uint8_t>(v & 0xffu);
+        }
+    }
+
+    if (!fast_bench) {
+        OmniHashTelemetrySnapshot snap_end{};
+        omnihash_get_telemetry(&snap_end);
+        if (snap_end.gpu_telemetry_live) {
+            result->gpu_energy_measured = true;
+            double avg_w = 0.5 * (snap_start.gpu_power_watts + snap_end.gpu_power_watts);
+            result->gpu_watts = avg_w;
+            result->gpu_temp_c = snap_end.gpu_temp_c;
+            double joules = avg_w * secs;
+            result->gpu_energy_uj = static_cast<uint64_t>(joules * 1e6);
+            if (joules > 0.0) {
+                result->hashes_per_joule = static_cast<double>(done) / joules;
+                result->joules_per_terahash = (joules / static_cast<double>(done)) * 1e12;
+            }
+        }
+    }
     return true;
 }

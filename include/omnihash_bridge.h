@@ -16,7 +16,8 @@ extern "C" {
 typedef enum {
     OMNI_ALGO_SHA256D    = 0,  // Bitcoin Double-SHA-256 (FIPS 180-4 + Midstate)
     OMNI_ALGO_BLAKE2B    = 1,  // RFC 7693 Blake2b-256 primitive
-    OMNI_ALGO_SCRATCHPAD = 2   // Synthetic 2-MiB L3 memory-hard benchmark (NOT RandomX)
+    OMNI_ALGO_SCRATCHPAD = 2,  // Synthetic 2-MiB L3 memory-hard benchmark (NOT RandomX)
+    OMNI_ALGO_SCRYPT     = 3   // Consensus Litecoin Scrypt-1024-1-1 (RFC 7914)
 } OmniHashAlgorithm;
 
 /**
@@ -34,6 +35,7 @@ typedef enum {
  */
 #define OMNI_WORK_FAST_BENCH     (1u << 0)
 #define OMNI_WORK_SKIP_LAST_HASH (1u << 1)
+#define OMNI_WORK_GPU_YIELD      (1u << 2)
 
 /**
  * Hardware capabilities & static specification detected dynamically at boot.
@@ -169,11 +171,15 @@ bool omnihash_pin_current_thread(uint32_t logical_core_index);
 void omnihash_sha256d_header(const uint8_t header80[80], uint8_t out_hash32[32]);
 void omnihash_sha256d_header_mode(const uint8_t header80[80], uint32_t cpu_mode, uint8_t out_hash32[32]);
 void omnihash_blake2b_block64(const uint8_t msg[64], uint32_t msg_len, uint8_t out_hash32[32]);
+void omnihash_scrypt_kdf(const uint8_t* pw, uint32_t pw_len, const uint8_t* salt, uint32_t salt_len, uint32_t n_cost, uint32_t r_param, uint32_t p_param, uint8_t* out, uint32_t dk_len);
+void omnihash_scrypt_ltc_header(const uint8_t header80[80], uint8_t out_hash32[32]);
 void omnihash_compute_midstate(const uint8_t chunk1_64[64], uint32_t out_midstate[8], uint32_t tail12_words[3], const uint8_t tail12[12]);
 
 // Compute Execution
 void omnihash_execute_cpu_batch(const OmniHashWorkPayload* work, OmniHashResult* result);
 bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, OmniHashResult* result);
+void omnihash_execute_cpu_scrypt_batch(const uint8_t header80[80], uint32_t start_nonce, uint32_t max_nonces, const uint32_t target_be[8], uint32_t flags, OmniHashResult* result);
+bool omnihash_execute_gpu_scrypt_batch(const uint8_t header80[80], uint32_t start_nonce, uint32_t max_nonces, const uint32_t target_be[8], uint32_t gpu_local_size, uint32_t flags, OmniHashResult* result);
 
 // Hardware Tuning & DAG Validation
 bool omnihash_tune_gpu(uint32_t power_limit_watts, bool* out_clamped);

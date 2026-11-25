@@ -1,25 +1,25 @@
 <div align="center">
 
-# OmniHash-Engine (`v0.3.0`)
+# OmniHash-Engine (`v0.3.1`)
 
 **Zero-Dependency Rust + C++20 / OpenCL / CUDA Cryptographic Hashing, Hardware Telemetry, MEP Governor & Non-Custodial Wallet Platform**
 
 [![Rust](https://img.shields.io/badge/Rust-2021%20(Zero%20Crates)-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![C++20](https://img.shields.io/badge/C%2B%2B20-SHA--NI%20%7C%20AVX2%20%7C%20Scalar-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
-[![OpenCL](https://img.shields.io/badge/OpenCL-3.0%20W16%20Kernel-FF6F00?style=for-the-badge&logo=opencl&logoColor=white)](https://www.khronos.org/opencl/)
+[![C++20](https://img.shields.io/badge/C%2B%2B20-SHA--NI%20%7C%20AVX2%20%7C%20Scrypt-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)](https://isocpp.org/)
+[![OpenCL](https://img.shields.io/badge/OpenCL-3.0%20W16%20%2B%20Scrypt-FF6F00?style=for-the-badge&logo=opencl&logoColor=white)](https://www.khronos.org/opencl/)
 [![CUDA](https://img.shields.io/badge/CUDA-Optional%20nvcc%20PTX-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-zone)
 [![NVIDIA NVML](https://img.shields.io/badge/NVML-Hardware%20Board%20Telemetry-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/management-library-nvml)
 [![CMake](https://img.shields.io/badge/CMake-%2FW4%20Zero%20Warnings-064F8C?style=for-the-badge&logo=cmake&logoColor=white)](https://cmake.org/)
-[![Windows](https://img.shields.io/badge/Windows-WinHTTP%20%7C%20SChannel%20TLS-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://learn.microsoft.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](Cargo.toml)
+[![Windows](https://img.shields.io/badge/Windows-WinHTTP%20TLS%20(SChannel%20Unverified%20Live)-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://learn.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 
-### Supported Wallet Networks (Module 17 — Non-Custodial Watch-Only)
+### Supported Networks & Verification Status
 
-![Bitcoin](https://img.shields.io/badge/Bitcoin-BTC%20(Verified%20PoW)-F7931A?style=flat-square&logo=bitcoin&logoColor=white)
-![Monero](https://img.shields.io/badge/Monero-XMR%20(Wallet%20%26%20RPC%20Only)-FF6600?style=flat-square&logo=monero&logoColor=white)
-![Ergo](https://img.shields.io/badge/Ergo-ERG%20(Wallet%20Validation%20Only)-000000?style=flat-square)
-![Litecoin](https://img.shields.io/badge/Litecoin-LTC%20(Wallet%20Validation%20Only)-345D9D?style=flat-square&logo=litecoin&logoColor=white)
-![Ethereum Classic](https://img.shields.io/badge/Ethereum%20Classic-ETC%20(Gated%20%2F%204GB%20Limit)-328332?style=flat-square&logo=ethereum&logoColor=white)
+![Bitcoin](https://img.shields.io/badge/Bitcoin-BTC%20SHA--256d%20(Verified%20PoW)-F7931A?style=flat-square&logo=bitcoin&logoColor=white)
+![Litecoin](https://img.shields.io/badge/Litecoin-LTC%20Scrypt--1024--1--1%20(Verified%20PoW)-345D9D?style=flat-square&logo=litecoin&logoColor=white)
+![Monero](https://img.shields.io/badge/Monero-XMR%20(Wallet%20%26%20RPC%20Only%20%7C%20No%20RandomX)-FF6600?style=flat-square&logo=monero&logoColor=white)
+![Ergo](https://img.shields.io/badge/Ergo-ERG%20(Wallet%20Only%20%7C%204GB%20DAG%20Blocked)-000000?style=flat-square)
+![Ethereum Classic](https://img.shields.io/badge/Ethereum%20Classic-ETC%20(Wallet%20Only%20%7C%204GB%20DAG%20Blocked)-328332?style=flat-square&logo=ethereum&logoColor=white)
 
 </div>
 
@@ -27,34 +27,35 @@
 
 ## Overview
 
-**OmniHash-Engine (`v0.3.0`)** is a scratch-built, zero-fee (`0.00%` dev fee) heterogeneous systems engine built in **pure `std` Rust (`0` external crates)** paired with an **ABI-verified C++20 / OpenCL / optional CUDA native core**. Designed around empirical measurement and strict financial honesty, it combines:
+**OmniHash-Engine (`v0.3.1`)** is a scratch-built, zero-fee (`0.00%` dev fee) systems benchmarking, verification, telemetry, and non-custodial wallet suite written in **pure `std` Rust (`0` external crates)** backed by an **ABI-checked C++20 / OpenCL / optional CUDA native engine**:
 
-- **Consensus Bitcoin Double-SHA-256 (`SHA-256d`) Engines:**
-  - CPU dual-issue x86 **SHA-NI (`sha256d_batch_shani_x2`)**, **8-way AVX2 SIMD (`sha256d_batch_avx2`)**, and **C++20 Scalar** fallback with physical-cores-first Windows thread affinity.
-  - GPU **OpenCL (`W16`)** kernel featuring circular 16-word registers (`W[16]`), Turing `bitselect` (`LOP3.LUT`) instructions, host-precomputed Chunk-2 Rounds `0–2` & `c16/c17`, Pass-2 Round-60 early target rejection, `32M` default batching, and automatic work-group capability discovery.
-  - Optional native CUDA C++ kernel (`src/gpu_engine.cu`) when `nvcc` is available, plus verified **RFC 7693 `Blake2b-256`**.
-- **Scientific Benchmarking & Empirical MEP Governor:** Barrier-synchronized timing (closed strictly after `join()` and `clFinish()`), cache-line padded worker counters, warm-up windows, multi-repetition mean/median/stddev/min/max, separate CPU/GPU efficiency (`H/J` & `J/TH`), and empirical `EFFICIENCY` / `BALANCED` / `PERFORMANCE` profiles.
-- **Strict Hardware Telemetry Provenance:** Separates direct NVIDIA `NVML_SENSOR` board readings from software CPU package estimates (`OS_TDP_ESTIMATE`) and explicitly distinguishes monitored component draw from laptop wall power.
-- **Production Stratum V1 & Live Network Audit:** Native coinbase/merkle 80-byte block header builder, local loopback protocol simulator (`--dry-run` / `--local-test`), strict OS-verified WinHTTP HTTPS telemetry, read-only public Stratum subscribe probes, and SChannel TLS client support (compiled; plaintext simulator & public probes verified live).
-- **Module 17 Non-Custodial Wallet & Payout Manager (`wallet`):** Pure-Rust checksum validation (`Base58Check`, `Bech32`/`Bech32m`, `Monero Block-Base58`, `Blake2b-256`, `Keccak-256`/`EIP-55`), cross-network mismatch alerts, private-key/mnemonic blocking, read-only JSON-RPC allowlisting, watch-only Bitcoin Core support, on-chain explorer TX lookups, credential redaction, and segregation of `SimulatedLocal` vs `Confirmed` payouts.
+- **Verified Proof-of-Work & Hash Backends:**
+  - **Bitcoin `SHA-256d`:** CPU dual-issue **SHA-NI (`sha256d_batch_shani_x2` with Pass-2 Round 60–61 early exit)**, **AVX2 8-Way SIMD**, **C++20 Scalar**, and **OpenCL `W16`** (`WG=32` Turing warp alignment, `bitselect`/`LOP3`, Pass-1 Round 0–2 host precompute, Round-60 early exit, non-spinning `clFlush` yield). Solves **Bitcoin Genesis Block #0** across all 5 backends.
+  - **Litecoin `Scrypt-1024-1-1` (`RFC 7914`):** Consensus CPU (`src/scrypt.hpp`) and coalesced-VRAM OpenCL GPU (`scrypt_ltc_gpu_kernel`) engines verified against **RFC 7914 (`password`/`NaCl`)** and **Litecoin Genesis Block #0**.
+  - **`Blake2b-256` (`RFC 7693`) & `2 MiB` L3 Scratchpad:** Verified `Blake2b-256` (CPU/GPU) plus a clearly labeled synthetic `2 MiB` L3 cache/RAM stress benchmark (explicitly **not** Monero consensus RandomX).
+- **Scientific Benchmarking & Interleaved A/B (`ab-test`, `mep-sweep`, `stress-max`):** Barrier-synchronized monotonic timers, cache-line padded counters, **interleaved `A/B/A/B` 95% confidence-interval comparisons**, **EMPIRICAL `EFFICIENCY` (GPU-only `WG=32`) / `BALANCED` / `PERFORMANCE` profiles**, and full **12-thread CPU + GPU simultaneous max-potential stress testing** (`stress-max`).
+- **Module 17 Non-Custodial Wallet Manager (`wallet`):** Watch-only multi-chain receiving address validation (`BTC`, `XMR`, `ERG`, `LTC`, `ETC`), private-key/WIF/xprv/mnemonic blocking, read-only JSON-RPC allowlist, credential redaction, and `SimulatedLocal` vs on-chain `Confirmed` TX segregation.
 
 ---
 
 ## Measured Performance (`AMD Ryzen 5 4600H` + `GTX 1650 Ti 4 GiB`, Windows)
 
-All benchmarks compare unmodified `v0.2.0` against tuned `v0.3.0` under identical warm-up, barrier synchronization, and equal laptop Embedded Controller (EC) power envelopes (`~28.5 W` sustained warm clamp vs `~49 W` cool boost window):
+All gains below are measured against the **non-regressed `v0.1.0` baseline** as well as `v0.2.0` (noting `v0.2.0` had a Windows SMT affinity regression on CPU `6T`):
 
-| Workload / Mode | `v0.1.0` Legacy | `v0.2.0` Baseline | `v0.3.0` Sustained (`~28.5 W` EC) | `v0.3.0` Cool Boost (`~49 W`) | Gain vs `v0.2.0` (Equal Power) |
+| Profile / Workload | `v0.1.0` Baseline | `v0.2.0` | `v0.3.0` (`~28.5 W` EC) | `v0.3.1` (`~28.7 W` Steady) | Gain vs `v0.1.0` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Combined `6T + GPU` (60s × 3 Mean)** | `338.72 MH/s` | `354.50 MH/s` (`70.85 W`) | **`654.51 MH/s`** (`62.79 W`, 0 throttling) | **`775.61 MH/s`** (Peak `799.07`, 5s `818.14`) | **`+84.6%` sustained** (`+118.8%` boost) |
-| **GPU-Only OpenCL (60s @ ~28.5 W)** | `274.86 MH/s` | `380.52 MH/s` (`28.16 W`) | **`543.53 MH/s`** (`28.52 W`, `1.91e7 H/J`) | `666.06–724.56 MH/s` (Peak `749.95`) | **`+42.8%`** (`+163.0 MH/s` @ ~28.5 W) |
-| **GPU-Only Tuned `WG=32` (15s × 3 @ 28.8 W)** | — | — | **`573.49 MH/s`** (`28.76 W`, **`1.994e7 H/J`**) | — | **`+50.7%`** (`20.02 MH/J` peak!) |
-| **CPU-Only `6T` (60s Sustained)** | `63.87 MH/s` | `45.17 MH/s` (`29.69 W`) | **`108.30–115.85 MH/s`** | `126.81–129.80 MH/s` | **`+139.7% – +156.5%`** |
-| **Combined Energy Efficiency** | — | `5.00e6 H/J` | **`1.042e7 H/J`** (`95,938 J/TH`) | `9.85e6 H/J` (`101,539 J/TH`) | **`+108.4%`** |
-| **15-Minute Stability (`900.1s`)** | — | — | **`626.88 MH/s` full / `650.95 MH/s` (Epochs 1–858)** | — | **Exit `0`** (recovered cleanly from transient 28s OS idle dip) |
+| **`EFFICIENCY` (GPU-Only `WG=32`)** | `274.86 MH/s` | `380.52 MH/s` (`28.16 W`) | `543.53–573.49 MH/s` | **`560.98 MH/s`** @ `28.74 W` (**`1.952e7 H/J`**) | **`+104.1%` (`1.83×` more H/J than Combined)** |
+| **`PERFORMANCE` (`6T + GPU`, Sustained)** | `338.72 MH/s` | `354.50 MH/s` (`70.85 W`) | `654.51 MH/s` (`62.79 W`) | **`670.09 MH/s`** (`StdDev 0.02`, `62.64 W`, `1.07e7 H/J`) | **`+97.8%` (`~2.0×`)** |
+| **`CPU-Only` (`6T` Physical Cores)** | `63.87 MH/s` | `45.17 MH/s` *(regressed)* | `108.30–126.81 MH/s` | **`141.88 MH/s`** mean (`145.51` peak @ `29.5 W`, `4.80e6 H/J`) | **`+70% – +122%`** |
+| **Interleaved `WG=32` vs `WG=64` (`A/B × 4`)** | — | — | — | `560.98` vs `559.41 MH/s` (**`+1.57 MH/s`**, `95% CI [+0.31, +2.82]`) | Thermal bias removed |
+| **Litecoin `Scrypt-1024-1-1` (`LTC`)** | Not Impl. | Not Impl. | Not Impl. | **`16.2 kH/s` GPU** (`29.8 W`) + **`13.8 kH/s` CPU `6T`** | Real `RFC 7914` PoW |
+| **`stress-max` (All 12T CPU + GPU, `90.4s`)** | — | — | — | `512.5` GPU BTC + `50.5` CPU BTC + `6.87 kH` LTC + `166.0 kH` L3 (`67 °C` max, `0` crashes) | Full thermal validation |
+| **15-Minute Stability (`900.1s`, `v0.3.0`)** | — | — | `626.88 MH/s` (`650.95` Epochs 1–858) | Clean completion (`exit 0`, auto-recovered from 28s OS idle dip) | — |
 
-> **Forensic Note on 1-Second Epoch Alternation (`~534` vs `~567 MH/s`):** At `~28.5 W`, each `33,554,432`-nonce GPU launch finishes in `~61.2 ms`. Each `~1.005 s` polling window therefore observes either **16 completed batches (`534 MH/s`)** or **17 batches (`567 MH/s`)**. Final run rates integrate verified counters after `clFinish()`, eliminating boundary quantization.  
-> **Honest Profitability Note:** Consumer `SHA-256d` at `~654.5 MH/s` yields ~`$0.000017/day` gross against `~$0.136–$0.181/day` electricity at `$0.12/kWh` (`~1.348e14` BTC difficulty). Altcoin kernels (`RandomX`, `Autolykos2`, `Etchash`, `Scrypt`) are **NOT IMPLEMENTED** (`4 GiB` VRAM is exceeded by late-2026 `Etchash`/`KawPow`/`Autolykos2` DAG sizes).
+> **Engineering Reality Disclosures:**
+> 1. **1-Second Alternation (`~534` vs `~567 MH/s`):** Discrete batch completion quantization (`33.55M` nonces/launch ≈ `61.2 ms`) yields `16` vs `17` completed batches per `1.005s` polling window; total run stats use post-`clFinish` barriers.
+> 2. **Economics:** Even at `~1.95e7 H/J`, consumer SHA-256d (`~0.02 GH/J`) is `~3,000–5,500×` below break-even (`~60–110 GH/J` at `1.348e14` BTC diff & `$0.12/kWh`), and `~30 kH/s` LTC Scrypt is non-competitive vs Scrypt ASICs. Late-2026 **Etchash / KawPow / Autolykos2** DAGs exceed 4 GiB usable Windows VRAM, and **RandomX** (`XMR`) is **NOT IMPLEMENTED**.
+> 3. **Telemetry & TLS Labels:** GPU watts use hardware **`NVML_SENSOR`**, while Windows CPU watts use **`OS_TDP_ESTIMATE`** (`!= total laptop wall power`). WinHTTP HTTPS is live-verified; Windows **SChannel Stratum TLS (`stratum+ssl://`)** is **compiled only / NOT live-verified**.
 
 ---
 
@@ -64,8 +65,8 @@ All benchmarks compare unmodified `v0.2.0` against tuned `v0.3.0` under identica
 flowchart TB
     CLI["Rust CLI Entrypoint (src/main.rs - Pure std, 0 External Crates)"]
 
-    subgraph Core["Rust Orchestration & Protocol Modules"]
-        MEP["MEP Governor & Barrier Benchmarks (src/mep.rs)"]
+    subgraph Core["Rust Orchestration, Benchmarks & Security Modules"]
+        MEP["MEP Governor, A/B Test & stress-max (src/mep.rs)"]
         STR["Stratum V1 Client & Local Sim (src/stratum.rs)"]
         ARB["Profitability & VRAM DAG Arbiter (src/arbiter.rs)"]
         NET["Live Network & Subscribe Probes (src/network.rs)"]
@@ -73,17 +74,18 @@ flowchart TB
         CFG["Config & Secret Redaction (src/config.rs)"]
     end
 
-    subgraph ABI["ABI-Checked FFI Bridge"]
+    subgraph ABI["ABI-Checked FFI Bridge & CI"]
         FFI["Rust FFI + offset_of! Guards (src/ffi.rs)"]
-        HDR["64B-Aligned C Bridge Structs (include/omnihash_bridge.h)"]
+        HDR["64B-Aligned C Bridge (include/omnihash_bridge.h)"]
+        CI["MIT LICENSE + GitHub Actions CI (.github/workflows/ci.yml)"]
     end
 
-    subgraph Native["Native C++20 / GPU / OS Engine (CMake /W4)"]
-        CPU["CPU SHA-256d: SHA-NI x2 ILP, AVX2 8-Way, Scalar + Blake2b (src/cpu_engine.cpp)"]
-        OCL["OpenCL 3.0 W16 Kernel: LOP3 bitselect, R60 Early-Out (src/gpu_opencl.cpp)"]
+    subgraph Native["Native C++20 / OpenCL / Optional CUDA Engine (CMake /W4)"]
+        CPU["CPU: SHA-NI x2 R60, AVX2, Scalar, Scrypt, Blake2b, L3 (src/cpu_engine.cpp + scrypt.hpp)"]
+        OCL["OpenCL 3.0: W16 LOP3 + clFlush Yield + Scrypt GPU (src/gpu_opencl.cpp)"]
         CUDA["Optional Native CUDA Kernel via nvcc (src/gpu_engine.cu)"]
         TEL["Physical-First Pinning, NVML Sensors, OS TDP Est (src/telemetry.cpp)"]
-        TLS["Windows WinHTTP HTTPS & SChannel TLS (src/net_tls.cpp)"]
+        TLS["WinHTTP HTTPS (Live) & SChannel TLS (Compiled Only) (src/net_tls.cpp)"]
     end
 
     CLI --> MEP
@@ -109,123 +111,79 @@ flowchart TB
 
 ---
 
-## Build & Verification Instructions
-
-### Prerequisites
-
-- **Rust toolchain** (MSVC target on Windows, `cargo` & `clippy`)
-- **CMake (>= 3.20)** + **Visual Studio 2022 / MSVC (`/W4`, C++20)**
-- **OpenCL ICD / GPU Drivers** (NVIDIA CUDA/OpenCL runtime preinstalled on GeForce laptops)
-- Optional: **NVIDIA CUDA Toolkit (`nvcc`)** for building `src/gpu_engine.cu`
-
-### Clean Build & Full Test Suite
+## Build & Verification
 
 ```powershell
 # 1. Clean native C++20 /W4 CMake verification build (must emit 0 warnings)
 cmake -S . -B target/cmake_verify -DCMAKE_BUILD_TYPE=Release
 cmake --build target/cmake_verify --config Release --clean-first
 
-# 2. Rust formatting, strict Clippy lints, and all unit + integration tests
+# 2. Rust formatting, strict Clippy lints, and all unit + parser-fuzz + integration tests
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all
 
-# 3. Release binary build (automatically links native C++20/OpenCL via build.rs)
+# 3. Release binary build (links C++20/OpenCL automatically via build.rs)
 cargo build --release
 ```
 
 ---
 
-## CLI Command Reference & Usage Examples
-
-### 1. Hardware Telemetry & Differential Consensus Check
+## CLI Command Reference
 
 ```powershell
-# Inspect CPU ISA, physical/logical core map, NVML sensors, VRAM & OpenCL caps
+# Hardware sensors, physical/logical topology, NVML & VRAM audit
 .\target\release\omnihash-engine.exe hardware
 
-# Verify Bitcoin Genesis #0, 32 random headers, u32::MAX wrap & Blake2b across all 5 backends
+# Consensus check: SHA-256d (5 backends), Blake2b-256, RFC 7914 Scrypt & Litecoin Block #0 (CPU+GPU)
 .\target\release\omnihash-engine.exe verify
 
-# Run integrated self-tests (crypto, Stratum simulator, VRAM guard, stability smoke)
+# Full self-test suite (crypto, Stratum simulator, VRAM guard, stability smoke)
 .\target\release\omnihash-engine.exe test-all
-```
 
-### 2. Reproducible Benchmarks & Empirical MEP Tuning
+# GPU-only EFFICIENCY mode (WG=32 -> ~1.95e7 H/J) or PERFORMANCE combined mode
+.\target\release\omnihash-engine.exe benchmark --seconds 15 --runs 3 --threads 0 --gpu --local-size 32
+.\target\release\omnihash-engine.exe benchmark --seconds 60 --runs 3 --threads 6 --gpu --local-size 32
 
-```powershell
-# Combined CPU (6 physical cores) + GPU OpenCL benchmark (3 x 60s runs, WG=64, 32M batch)
-.\target\release\omnihash-engine.exe benchmark --seconds 60 --runs 3 --threads 6 --gpu --local-size 64 --gpu-k 1 --gpu-batch 33554432 --csv reports/V030_BENCHMARK_RESULTS.csv
+# Litecoin Scrypt benchmark (CPU 6T or OpenCL GPU)
+.\target\release\omnihash-engine.exe benchmark --algo scrypt --seconds 10 --runs 2 --no-cpu --gpu
 
-# GPU-only high-efficiency Turing warp-aligned run (WG=32, 0 CPU threads -> ~1.99e7 H/J)
-.\target\release\omnihash-engine.exe benchmark --seconds 15 --runs 3 --threads 0 --gpu --local-size 32 --gpu-k 1 --gpu-batch 33554432
+# Interleaved A/B/A/B WG=32 vs WG=64 benchmark with 95% confidence interval
+.\target\release\omnihash-engine.exe ab-test --seconds 15 --pairs 4 --wg-a 32 --wg-b 64 --csv reports/V031_AB_WG32_VS_64.csv
 
-# Force specific CPU ISA paths for scientific comparison
-.\target\release\omnihash-engine.exe benchmark --seconds 10 --runs 1 --threads 6 --scalar
-.\target\release\omnihash-engine.exe benchmark --seconds 10 --runs 1 --threads 6 --avx2
+# Full-system concurrent stress across ALL 12 CPU threads + OpenCL GPU
+.\target\release\omnihash-engine.exe stress-max --seconds 90 --max-temp 85 --csv reports/V031_MAX_STRESS.csv
 
-# Run full empirical MEP sweep (CPU 1..12T, GPU WG/K variants, auto EFFICIENCY/BALANCED/PERFORMANCE selection)
-.\target\release\omnihash-engine.exe mep-sweep --step-ms 1200 --runs 3 --csv reports/V030_BENCHMARK_RESULTS.csv
-```
-
-### 3. Live Network Audit, Profitability Arbiter & Stratum V1
-
-```powershell
-# Check live Bitcoin block height, difficulty, spot price & read-only Stratum reachability
+# Live network reachability, profitability arbiter, local Stratum simulator & non-custodial wallet
 .\target\release\omnihash-engine.exe network-status
-
-# Hardware-calibrated BTC profitability calculation vs real electricity tariff
 .\target\release\omnihash-engine.exe arbiter --kwh-cost 0.12 --pool-fee 1.0
-
-# Run local loopback Stratum V1 simulator (accept + reject + extranonce update + reconnect)
 .\target\release\omnihash-engine.exe stratum --dry-run
-
-# Authorized live Stratum mining (requires explicit credentials; exits cleanly with code 2 if omitted)
-.\target\release\omnihash-engine.exe stratum --live --host solo.ckpool.org:3333 --user YOUR_BTC_ADDRESS.rig1 --pass x --jobs 1
-```
-
-### 4. Module 17: Non-Custodial Multi-Chain Wallet & Payout Manager
-
-```powershell
-# Display supported chains, hardware/impl readiness gates & saved watch-only payout profiles
 .\target\release\omnihash-engine.exe wallet list
-
-# Run all 13 wallet security, codec, RPC allowlist, HTTP 401 & live Hal Finney TX tests
 .\target\release\omnihash-engine.exe wallet test --live-lookup
-
-# Validate a receiving address and catch cross-network mismatches cleanly
-.\target\release\omnihash-engine.exe wallet validate --network btc --env mainnet bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4j
-
-# Register a separate public payout profile (NO private keys/seeds ever accepted)
-.\target\release\omnihash-engine.exe wallet add --network btc --env testnet --address tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx --pool testnet.pool:3333 --worker rig4600h
-
-# Inspect live TX confirmation status & payout ledger (segregates SimulatedLocal vs Confirmed)
-.\target\release\omnihash-engine.exe wallet payout-history --lookup-txid f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16
 ```
 
 ---
 
-## Detailed Engineering Documentation (`reports/`)
+## Detailed Engineering Reports (`reports/`)
 
 | Report | Contents |
 | :--- | :--- |
-| [V030_OPTIMIZATION_REPORT.md](reports/V030_OPTIMIZATION_REPORT.md) | Complete `v0.1.0` -> `v0.2.0` -> `v0.3.0` summary, architecture deltas & profile selections |
-| [V030_CPU_ANALYSIS.md](reports/V030_CPU_ANALYSIS.md) | Ryzen 5 4600H `1..12T` scaling, physical-core pinning fix, Scalar vs AVX2 vs SHA-NI x2 |
-| [V030_GPU_ANALYSIS.md](reports/V030_GPU_ANALYSIS.md) | GTX 1650 Ti `W16` kernel, `WG=32` discovery, `534/567` batch quantization forensics |
+| [V031_OPTIMIZATION_AND_STRESS_REPORT.md](reports/V031_OPTIMIZATION_AND_STRESS_REPORT.md) | `stress-max` 12T+GPU verdict, `RFC 7914` LTC Scrypt, interleaved `A/B` 95% CI, CPU R60 & `clFlush` yield |
+| [V030_OPTIMIZATION_REPORT.md](reports/V030_OPTIMIZATION_REPORT.md) | Core `v0.3.0` architecture overhaul & baseline comparison |
+| [V030_CPU_ANALYSIS.md](reports/V030_CPU_ANALYSIS.md) | Ryzen 5 4600H `1..12T` scaling, physical-core pinning fix, Scalar vs AVX2 vs SHA-NI |
+| [V030_GPU_ANALYSIS.md](reports/V030_GPU_ANALYSIS.md) | GTX 1650 Ti `W16` kernel & `534/567` batch quantization forensics |
 | [V030_POWER_ANALYSIS.md](reports/V030_POWER_ANALYSIS.md) | Component `H/s/W`, `J/TH`, kWh/day @ `$0.12/kWh`, `NVML_SENSOR` vs `OS_TDP_ESTIMATE` |
-| [V030_STABILITY_REPORT.md](reports/V030_STABILITY_REPORT.md) | Full `900.097s` (15-min) stability run & Epoch 859–887 OS power suspend diagnostics |
-| [V030_CRYPTOGRAPHIC_VALIDATION.md](reports/V030_CRYPTOGRAPHIC_VALIDATION.md) | Consensus Block #0, 32-vector fuzzing, wraparound & RFC 7693 Blake2b differential proof |
-| [TEST_RESULTS.md](reports/TEST_RESULTS.md) | Verbatim pass/fail test matrix across CMake, Cargo, CLI & live/local suites |
+| [V030_STABILITY_REPORT.md](reports/V030_STABILITY_REPORT.md) | `900.097s` (15-min) stability run & transient OS suspend diagnostics |
+| [V030_CRYPTOGRAPHIC_VALIDATION.md](reports/V030_CRYPTOGRAPHIC_VALIDATION.md) | Consensus Block #0, 32-vector fuzzing, `u32::MAX` wraparound & RFC 7693 Blake2b |
+| [TEST_RESULTS.md](reports/TEST_RESULTS.md) | Verbatim pass/fail test matrix across CMake, Cargo & CLI suites |
 | [PRODUCTION_READINESS_REPORT.md](reports/PRODUCTION_READINESS_REPORT.md) | 10-category production engineering rubric & scoped deployment verdict |
 | [SECURITY_AUDIT.md](reports/SECURITY_AUDIT.md) | WinHTTP TLS, SChannel status, Module 17 guardrails & ABI safety audit |
 | [NETWORK_VALIDATION.md](reports/NETWORK_VALIDATION.md) | Verified separation of local sims, live TLS APIs, timeouts & unconfigured blocks |
 | [KNOWN_LIMITATIONS.md](reports/KNOWN_LIMITATIONS.md) | Unimplemented altcoin kernels, 4 GiB VRAM DAG bounds, EC power clamp & Windows RAPL |
-| [V030_BENCHMARK_RESULTS.csv](reports/V030_BENCHMARK_RESULTS.csv) | Raw telemetry CSV (`1..12T` sweep, `60s × 3`, `900s` run) |
-| [V030_GPU_WG32_EXPERIMENT.csv](reports/V030_GPU_WG32_EXPERIMENT.csv) | Raw `15s × 3` empirical `WG=32` vs `WG=64` comparison dataset |
-| [BENCHMARK_RESULTS.csv](reports/BENCHMARK_RESULTS.csv) | Preserved unmodified `v0.2.0` baseline CSV dataset |
+| Raw CSVs | [V031_MAX_STRESS.csv](reports/V031_MAX_STRESS.csv) · [V031_AB_WG32_VS_64.csv](reports/V031_AB_WG32_VS_64.csv) · [V031_EXPERIMENTS.csv](reports/V031_EXPERIMENTS.csv) · [V030_BENCHMARK_RESULTS.csv](reports/V030_BENCHMARK_RESULTS.csv) · [BENCHMARK_RESULTS.csv](reports/BENCHMARK_RESULTS.csv) |
 
 ---
 
 ## License
 
-MIT License — see [Cargo.toml](Cargo.toml). `0.00%` Developer Fee. Strictly Non-Custodial.
+MIT License — see [LICENSE](LICENSE). `0.00%` Developer Fee. Strictly Non-Custodial.

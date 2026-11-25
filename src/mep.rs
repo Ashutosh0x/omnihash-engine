@@ -1,8 +1,8 @@
 use crate::config::OmniConfig;
 use crate::ffi::{
-    self, OmniHashHardwareInfo, OMNI_ALGO_SCRATCHPAD, OMNI_ALGO_SHA256D, OMNI_CPU_AUTO,
-    OMNI_CPU_FORCE_AVX2, OMNI_CPU_FORCE_SCALAR, OMNI_CPU_FORCE_SHANI, OMNI_WORK_FAST_BENCH,
-    OMNI_WORK_SKIP_LAST_HASH,
+    self, OmniHashHardwareInfo, OMNI_ALGO_BLAKE2B, OMNI_ALGO_SCRATCHPAD, OMNI_ALGO_SCRYPT,
+    OMNI_ALGO_SHA256D, OMNI_CPU_AUTO, OMNI_CPU_FORCE_AVX2, OMNI_CPU_FORCE_SCALAR,
+    OMNI_CPU_FORCE_SHANI, OMNI_WORK_FAST_BENCH, OMNI_WORK_GPU_YIELD, OMNI_WORK_SKIP_LAST_HASH,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -212,6 +212,7 @@ pub fn run_timed_workload_opts(
     let genesis = ffi::genesis_block_header80();
     let cpu_batch = match algo {
         OMNI_ALGO_SCRATCHPAD => 4_096u32,
+        OMNI_ALGO_SCRYPT => 512u32,
         _ => {
             if cpu_mode == OMNI_CPU_FORCE_SCALAR {
                 500_000u32
@@ -222,8 +223,12 @@ pub fn run_timed_workload_opts(
     };
     let g_batch = if gpu_batch_nonces > 0 {
         gpu_batch_nonces
+    } else if algo == OMNI_ALGO_SCRYPT {
+        4_096u32
+    } else if algo == OMNI_ALGO_BLAKE2B {
+        4_194_304u32
     } else {
-        16_777_216u32
+        33_554_432u32
     };
 
     // phase: 0 = warm-up, 1 = barrier transition to measure, 2 = stop
@@ -267,7 +272,18 @@ pub fn run_timed_workload_opts(
 
             while phase_c.load(Ordering::Acquire) == 0 {
                 unsafe {
-                    ffi::omnihash_execute_cpu_batch(&work, &mut res);
+                    if algo == OMNI_ALGO_SCRYPT {
+                        ffi::omnihash_execute_cpu_scrypt_batch(
+                            genesis.as_ptr(),
+                            work.start_nonce,
+                            work.max_nonces,
+                            work.target_be.as_ptr(),
+                            work.flags,
+                            &mut res,
+                        );
+                    } else {
+                        ffi::omnihash_execute_cpu_batch(&work, &mut res);
+                    }
                 }
                 work.start_nonce = work.start_nonce.wrapping_add(work.max_nonces);
             }
@@ -280,7 +296,18 @@ pub fn run_timed_workload_opts(
                     thread::sleep(Duration::from_millis(20));
                 }
                 unsafe {
-                    ffi::omnihash_execute_cpu_batch(&work, &mut res);
+                    if algo == OMNI_ALGO_SCRYPT {
+                        ffi::omnihash_execute_cpu_scrypt_batch(
+                            genesis.as_ptr(),
+                            work.start_nonce,
+                            work.max_nonces,
+                            work.target_be.as_ptr(),
+                            work.flags,
+                            &mut res,
+                        );
+                    } else {
+                        ffi::omnihash_execute_cpu_batch(&work, &mut res);
+                    }
                 }
                 if res.ok {
                     slots_c[tid]
@@ -313,16 +340,38 @@ pub fn run_timed_workload_opts(
             g_batch,
             [0; 8],
         );
-        work.flags = OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH;
+        work.flags = OMNI_WORK_FAST_BENCH
+            | OMNI_WORK_SKIP_LAST_HASH
+            | if threads > 0 { OMNI_WORK_GPU_YIELD } else { 0 };
         work.gpu_local_size = gpu_local_size;
         work.gpu_stride_k = gpu_stride_k;
 
         handles.push(thread::spawn(move || {
+            if threads > 0 {
+                // Keep OpenCL feeder thread on trailing SMT sibling so physical workers avoid contention
+                unsafe {
+                    ffi::omnihash_pin_current_thread(11);
+                }
+            }
             let mut res = ffi::OmniHashResult::default();
             let mut set_name = false;
 
             while phase_c.load(Ordering::Acquire) == 0 {
-                let ok = unsafe { ffi::omnihash_execute_gpu_batch(&work, &mut res) };
+                let ok = unsafe {
+                    if algo == OMNI_ALGO_SCRYPT {
+                        ffi::omnihash_execute_gpu_scrypt_batch(
+                            genesis.as_ptr(),
+                            work.start_nonce,
+                            work.max_nonces,
+                            work.target_be.as_ptr(),
+                            work.gpu_local_size,
+                            work.flags,
+                            &mut res,
+                        )
+                    } else {
+                        ffi::omnihash_execute_gpu_batch(&work, &mut res)
+                    }
+                };
                 if !ok {
                     eprintln!("[GPU ERROR] {}", ffi::cstr_from_ptr(&res.error_message));
                     break;
@@ -333,7 +382,21 @@ pub fn run_timed_workload_opts(
             bar_c.wait();
 
             while phase_c.load(Ordering::Acquire) == 1 {
-                let ok = unsafe { ffi::omnihash_execute_gpu_batch(&work, &mut res) };
+                let ok = unsafe {
+                    if algo == OMNI_ALGO_SCRYPT {
+                        ffi::omnihash_execute_gpu_scrypt_batch(
+                            genesis.as_ptr(),
+                            work.start_nonce,
+                            work.max_nonces,
+                            work.target_be.as_ptr(),
+                            work.gpu_local_size,
+                            work.flags,
+                            &mut res,
+                        )
+                    } else {
+                        ffi::omnihash_execute_gpu_batch(&work, &mut res)
+                    }
+                };
                 if !ok {
                     eprintln!("[GPU ERROR] {}", ffi::cstr_from_ptr(&res.error_message));
                     break;
@@ -454,16 +517,21 @@ pub fn run_timed_workload_opts(
             let tot_h = (d_ch + d_gh) / dt;
             let hj = if tot_w > 0.0 { tot_h / tot_w } else { 0.0 };
             let jth = if hj > 0.0 { 1e12 / hj } else { 0.0 };
-            let cpu_rate_str = if algo == OMNI_ALGO_SCRATCHPAD {
+            let cpu_rate_str = if algo == OMNI_ALGO_SCRATCHPAD || algo == OMNI_ALGO_SCRYPT {
                 format!("{:>7.2} kH/s", (d_ch / dt) / 1e3)
             } else {
                 format!("{:>7.2} MH/s", (d_ch / dt) / 1e6)
             };
+            let gpu_rate_str = if algo == OMNI_ALGO_SCRYPT {
+                format!("{:>7.2} kH/s", (d_gh / dt) / 1e3)
+            } else {
+                format!("{:>7.2} MH/s", (d_gh / dt) / 1e6)
+            };
             println!(
-                "{:02}       | {} | {:>7.2} MH/s | {:>7.1} W  | {:>7.1} W  | {:>5.1} | {:>8.2e} H/J | {:>8.0} J/TH",
+                "{:02}       | {} | {} | {:>7.1} W  | {:>7.1} W  | {:>5.1} | {:>8.2e} H/J | {:>8.0} J/TH",
                 epoch,
                 cpu_rate_str,
-                (d_gh / dt) / 1e6,
+                gpu_rate_str,
                 cw,
                 gw,
                 snap.gpu_temp_c,
@@ -793,8 +861,8 @@ pub fn run_mep_sweep(
         );
     }
 
-    let mut best_wg = 128u32;
-    let mut best_k = 2u32;
+    let mut best_wg = 32u32;
+    let mut best_k = 1u32;
     let mut best_gpu_only: Option<BenchSample> = None;
 
     if info.has_opencl_gpu {
@@ -816,7 +884,7 @@ pub fn run_mep_sweep(
         );
 
         let mut best_gpu_score = 0.0f64;
-        for &wg in &[64u32, 128, 256, 512] {
+        for &wg in &[32u32, 64, 128, 256, 512] {
             if kern_wg > 0 && wg > kern_wg {
                 continue;
             }
@@ -899,7 +967,7 @@ pub fn run_mep_sweep(
         let mut best_bal_score = 0.0f64;
         let mut best_bal_rec: Option<GovernorRecommendation> = None;
 
-        for &tc in &[4usize, 6, 8, 10] {
+        for &tc in &[4usize, 5, 6, 8, 10] {
             if tc > max_threads {
                 continue;
             }
@@ -913,7 +981,7 @@ pub fn run_mep_sweep(
                     true,
                     best_wg,
                     best_k,
-                    16_777_216,
+                    33_554_432,
                     step_ms.max(1500),
                     500,
                     cfg.max_gpu_temp_c,
@@ -1000,4 +1068,601 @@ pub fn run_mep_sweep(
         );
     }
     println!("==========================================================================================");
+}
+
+/// Interleaved A/B/A/B/A/B comparison between two OpenCL work-group sizes (`wg_a` vs `wg_b`)
+/// under identical duration & warmup to eliminate thermal-drift bias, reporting paired 95% CI.
+#[allow(clippy::too_many_arguments)]
+pub fn run_interleaved_ab_wg_test(
+    info: &OmniHashHardwareInfo,
+    cfg: &OmniConfig,
+    wg_a: u32,
+    wg_b: u32,
+    seconds: u64,
+    pairs: usize,
+    threads: usize,
+    csv_path: Option<&str>,
+) {
+    if !info.has_opencl_gpu {
+        println!("[AB-TEST] No OpenCL GPU detected.");
+        return;
+    }
+    let n = pairs.max(2);
+    println!("==========================================================================================");
+    println!(
+        "   OmniHash Interleaved A/B/A/B GPU Work-Group Experiment (WG={} vs WG={}, {} pairs x {}s)  ",
+        wg_a, wg_b, n, seconds
+    );
+    println!("==========================================================================================");
+
+    let mut samples_a = Vec::with_capacity(n);
+    let mut samples_b = Vec::with_capacity(n);
+
+    for p in 1..=n {
+        for &(tag, wg) in &[("A", wg_a), ("B", wg_b)] {
+            let label = format!("ab_{}_wg{}_pair{}", tag, wg, p);
+            let s = run_timed_workload_opts(
+                &label,
+                OMNI_ALGO_SHA256D,
+                OMNI_CPU_AUTO,
+                threads,
+                true,
+                wg,
+                1,
+                33_554_432,
+                seconds * 1000,
+                1500,
+                cfg.max_gpu_temp_c,
+                cfg.electricity_usd_per_kwh,
+                false,
+                false,
+            );
+            if let Some(cp) = csv_path {
+                let _ = append_csv_row(cp, p, &s);
+            }
+            println!(
+                "  Pair {}/{} [{} | WG={:<3}] : GPU {:>7.2} MH/s | CPU {:>6.2} MH/s | {:>5.2} W | {:.1}->{:.1} C | {:.2e} H/J",
+                p,
+                n,
+                tag,
+                wg,
+                s.gpu_hashrate_hs / 1e6,
+                s.cpu_hashrate_hs / 1e6,
+                s.total_watts,
+                s.gpu_temp_start_c,
+                s.gpu_temp_end_c,
+                s.hashes_per_joule
+            );
+            if wg == wg_a {
+                samples_a.push(s);
+            } else {
+                samples_b.push(s);
+            }
+        }
+    }
+
+    let st_a = summarize_samples(&samples_a);
+    let st_b = summarize_samples(&samples_b);
+    let diffs: Vec<f64> = samples_a
+        .iter()
+        .zip(samples_b.iter())
+        .map(|(a, b)| (a.gpu_hashrate_hs - b.gpu_hashrate_hs) / 1e6)
+        .collect();
+    let mean_diff = diffs.iter().sum::<f64>() / (n as f64);
+    let var_diff = if n > 1 {
+        diffs
+            .iter()
+            .map(|&d| (d - mean_diff) * (d - mean_diff))
+            .sum::<f64>()
+            / ((n - 1) as f64)
+    } else {
+        0.0
+    };
+    let se_diff = (var_diff / (n as f64)).sqrt();
+    let t_crit = match n {
+        2 => 12.706,
+        3 => 4.303,
+        4 => 3.182,
+        5 => 2.776,
+        6 => 2.571,
+        _ => 2.262,
+    };
+    let ci95 = t_crit * se_diff;
+    let pct_delta = if st_b.mean_gpu_hs > 0.0 {
+        ((st_a.mean_gpu_hs - st_b.mean_gpu_hs) / st_b.mean_gpu_hs) * 100.0
+    } else {
+        0.0
+    };
+
+    println!("\n=== Interleaved Paired Statistical Verdict ===");
+    println!(
+        "  WG={:<3} Mean : {:.2} MH/s (Std {:.2}) @ {:.2} W | {:.3e} H/J",
+        wg_a,
+        st_a.mean_gpu_hs / 1e6,
+        st_a.stddev_hs / 1e6,
+        st_a.mean_watts,
+        st_a.mean_hj
+    );
+    println!(
+        "  WG={:<3} Mean : {:.2} MH/s (Std {:.2}) @ {:.2} W | {:.3e} H/J",
+        wg_b,
+        st_b.mean_gpu_hs / 1e6,
+        st_b.stddev_hs / 1e6,
+        st_b.mean_watts,
+        st_b.mean_hj
+    );
+    println!(
+        "  Paired Delta (WG{} - WG{}) : {:+.2} MH/s ({:+.2}%) | 95% CI: [{:+.2}, {:+.2}] MH/s",
+        wg_a,
+        wg_b,
+        mean_diff,
+        pct_delta,
+        mean_diff - ci95,
+        mean_diff + ci95
+    );
+    println!("==========================================================================================");
+}
+
+/// Runs ALL heterogeneous compute + memory-hard engines concurrently across CPU & GPU at max potential:
+/// - Stream 1 (GPU OpenCL WG=32): Bitcoin SHA-256d
+/// - Stream 2 (CPU 4T Physical):  Bitcoin SHA-256d (SHA-NI x2)
+/// - Stream 3 (CPU 4T):           Litecoin Scrypt (N=1024, r=1, p=1)
+/// - Stream 4 (CPU 4T):           2 MiB L3 Scratchpad (RandomX-Class Cache/DRAM Stress, NOT Monero RandomX) + Blake2b
+pub fn run_concurrent_max_stress(
+    info: &OmniHashHardwareInfo,
+    cfg: &OmniConfig,
+    seconds: u64,
+    csv_path: Option<&str>,
+) {
+    let logical = info.cpu_logical_cores.max(2) as usize;
+    let btc_cpu_t = (logical / 3).max(1);
+    let ltc_cpu_t = (logical / 3).max(1);
+    let mem_cpu_t = logical.saturating_sub(btc_cpu_t + ltc_cpu_t).max(1);
+    let use_gpu = info.has_opencl_gpu;
+    let total_workers = btc_cpu_t + ltc_cpu_t + mem_cpu_t + if use_gpu { 1 } else { 0 };
+
+    println!("==========================================================================================================");
+    println!("  OmniHash v0.3.1 Full-System Multi-Algorithm Concurrent Stress Test (Max Hardware Potential Check)      ");
+    println!("==========================================================================================================");
+    println!(
+        "  CPU Topology     : {} ({}P / {}L) | Tariff ${:.4}/kWh | Thermal Limit {:.1} C",
+        ffi::cstr_to_string(&info.cpu_brand),
+        info.cpu_physical_cores,
+        info.cpu_logical_cores,
+        cfg.electricity_usd_per_kwh,
+        cfg.max_gpu_temp_c
+    );
+    println!(
+        "  Stream 1 (GPU)   : Bitcoin SHA-256d (OpenCL W16, WG=32, 32M batch) [Enabled={}]",
+        use_gpu
+    );
+    println!(
+        "  Stream 2 (CPU {}) : Bitcoin SHA-256d (x86 SHA-NI x2, Real Verified PoW)",
+        btc_cpu_t
+    );
+    println!(
+        "  Stream 3 (CPU {}) : Litecoin Scrypt-1024-1-1 (RFC 7914 Verified PoW)",
+        ltc_cpu_t
+    );
+    println!(
+        "  Stream 4 (CPU {}) : 2 MiB L3 Scratchpad + Blake2b (RandomX-Class Cache/DRAM Stress; NOT Monero Consensus RandomX)",
+        mem_cpu_t
+    );
+    println!("==========================================================================================================");
+
+    let genesis = ffi::genesis_block_header80();
+    let phase = Arc::new(AtomicUsize::new(0));
+    let thermal_backoff = Arc::new(AtomicBool::new(false));
+    let thermal_pause = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(total_workers + 1));
+
+    let gpu_sha_cnt = Arc::new(PaddedCounter(AtomicU64::new(0)));
+    let cpu_sha_cnt = Arc::new(PaddedCounter(AtomicU64::new(0)));
+    let cpu_ltc_cnt = Arc::new(PaddedCounter(AtomicU64::new(0)));
+    let cpu_mem_cnt = Arc::new(PaddedCounter(AtomicU64::new(0)));
+
+    let mut handles = Vec::with_capacity(total_workers);
+
+    // Spawn BTC CPU SHA-NI workers
+    for tid in 0..btc_cpu_t {
+        let ph = Arc::clone(&phase);
+        let bk = Arc::clone(&thermal_backoff);
+        let ps = Arc::clone(&thermal_pause);
+        let bar = Arc::clone(&barrier);
+        let cnt = Arc::clone(&cpu_sha_cnt);
+        let mut work = ffi::build_work_from_header80(
+            OMNI_ALGO_SHA256D,
+            OMNI_CPU_AUTO,
+            &genesis,
+            (tid as u32).wrapping_mul(50_000_000),
+            2_000_000,
+            [0; 8],
+        );
+        work.flags = OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH;
+        handles.push(thread::spawn(move || {
+            unsafe { ffi::omnihash_pin_current_thread(tid as u32) };
+            let mut res = ffi::OmniHashResult::default();
+            while ph.load(Ordering::Acquire) == 0 {
+                unsafe { ffi::omnihash_execute_cpu_batch(&work, &mut res) };
+                work.start_nonce = work.start_nonce.wrapping_add(work.max_nonces);
+            }
+            bar.wait();
+            while ph.load(Ordering::Acquire) == 1 {
+                if ps.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                if bk.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                unsafe { ffi::omnihash_execute_cpu_batch(&work, &mut res) };
+                if res.ok {
+                    cnt.0.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                }
+                work.start_nonce = work.start_nonce.wrapping_add(work.max_nonces);
+            }
+        }));
+    }
+
+    // Spawn LTC CPU Scrypt workers
+    for idx in 0..ltc_cpu_t {
+        let tid = btc_cpu_t + idx;
+        let ph = Arc::clone(&phase);
+        let bk = Arc::clone(&thermal_backoff);
+        let ps = Arc::clone(&thermal_pause);
+        let bar = Arc::clone(&barrier);
+        let cnt = Arc::clone(&cpu_ltc_cnt);
+        let mut start_nonce = (tid as u32).wrapping_mul(10_000_000);
+        let target = [0u32; 8];
+        handles.push(thread::spawn(move || {
+            unsafe { ffi::omnihash_pin_current_thread(tid as u32) };
+            let mut res = ffi::OmniHashResult::default();
+            while ph.load(Ordering::Acquire) == 0 {
+                unsafe {
+                    ffi::omnihash_execute_cpu_scrypt_batch(
+                        genesis.as_ptr(),
+                        start_nonce,
+                        256,
+                        target.as_ptr(),
+                        OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH,
+                        &mut res,
+                    );
+                }
+                start_nonce = start_nonce.wrapping_add(256);
+            }
+            bar.wait();
+            while ph.load(Ordering::Acquire) == 1 {
+                if ps.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                if bk.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                unsafe {
+                    ffi::omnihash_execute_cpu_scrypt_batch(
+                        genesis.as_ptr(),
+                        start_nonce,
+                        512,
+                        target.as_ptr(),
+                        OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH,
+                        &mut res,
+                    );
+                }
+                if res.ok {
+                    cnt.0.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                }
+                start_nonce = start_nonce.wrapping_add(512);
+            }
+        }));
+    }
+
+    // Spawn 2 MiB L3 Memory-Hard Scratchpad + Blake2b workers
+    for idx in 0..mem_cpu_t {
+        let tid = btc_cpu_t + ltc_cpu_t + idx;
+        let ph = Arc::clone(&phase);
+        let bk = Arc::clone(&thermal_backoff);
+        let ps = Arc::clone(&thermal_pause);
+        let bar = Arc::clone(&barrier);
+        let cnt = Arc::clone(&cpu_mem_cnt);
+        let mut work_mem = ffi::build_work_from_header80(
+            OMNI_ALGO_SCRATCHPAD,
+            OMNI_CPU_AUTO,
+            &genesis,
+            (tid as u32).wrapping_mul(1_000_000),
+            2048,
+            [0; 8],
+        );
+        work_mem.flags = OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH;
+        let mut work_b2 = ffi::build_work_from_header80(
+            OMNI_ALGO_BLAKE2B,
+            OMNI_CPU_AUTO,
+            &genesis,
+            (tid as u32).wrapping_mul(1_000_000),
+            50_000,
+            [0; 8],
+        );
+        work_b2.flags = OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH;
+        handles.push(thread::spawn(move || {
+            unsafe { ffi::omnihash_pin_current_thread(tid as u32) };
+            let mut res = ffi::OmniHashResult::default();
+            while ph.load(Ordering::Acquire) == 0 {
+                unsafe { ffi::omnihash_execute_cpu_batch(&work_mem, &mut res) };
+                work_mem.start_nonce = work_mem.start_nonce.wrapping_add(work_mem.max_nonces);
+            }
+            bar.wait();
+            while ph.load(Ordering::Acquire) == 1 {
+                if ps.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                if bk.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                unsafe { ffi::omnihash_execute_cpu_batch(&work_mem, &mut res) };
+                if res.ok {
+                    cnt.0.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                }
+                work_mem.start_nonce = work_mem.start_nonce.wrapping_add(work_mem.max_nonces);
+                unsafe { ffi::omnihash_execute_cpu_batch(&work_b2, &mut res) };
+                work_b2.start_nonce = work_b2.start_nonce.wrapping_add(work_b2.max_nonces);
+            }
+        }));
+    }
+
+    // Spawn GPU OpenCL BTC SHA-256d WG=32 worker
+    if use_gpu {
+        let ph = Arc::clone(&phase);
+        let ps = Arc::clone(&thermal_pause);
+        let bar = Arc::clone(&barrier);
+        let cnt = Arc::clone(&gpu_sha_cnt);
+        let mut work = ffi::build_work_from_header80(
+            OMNI_ALGO_SHA256D,
+            OMNI_CPU_AUTO,
+            &genesis,
+            3_000_000_000,
+            33_554_432,
+            [0; 8],
+        );
+        work.flags = OMNI_WORK_FAST_BENCH | OMNI_WORK_SKIP_LAST_HASH | OMNI_WORK_GPU_YIELD;
+        work.gpu_local_size = 32;
+        work.gpu_stride_k = 1;
+        handles.push(thread::spawn(move || {
+            unsafe { ffi::omnihash_pin_current_thread(11) };
+            let mut res = ffi::OmniHashResult::default();
+            while ph.load(Ordering::Acquire) == 0 {
+                let ok = unsafe { ffi::omnihash_execute_gpu_batch(&work, &mut res) };
+                if !ok {
+                    eprintln!(
+                        "[GPU STRESS ERROR] {}",
+                        ffi::cstr_from_ptr(&res.error_message)
+                    );
+                    break;
+                }
+                work.start_nonce = work.start_nonce.wrapping_add(work.max_nonces);
+            }
+            bar.wait();
+            while ph.load(Ordering::Acquire) == 1 {
+                if ps.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                let ok = unsafe { ffi::omnihash_execute_gpu_batch(&work, &mut res) };
+                if !ok {
+                    eprintln!(
+                        "[GPU STRESS ERROR] {}",
+                        ffi::cstr_from_ptr(&res.error_message)
+                    );
+                    break;
+                }
+                cnt.0.fetch_add(res.hashes_completed, Ordering::Relaxed);
+                work.start_nonce = work.start_nonce.wrapping_add(work.max_nonces);
+            }
+        }));
+    }
+
+    // Warm-up 1.5s then simultaneous barrier start
+    thread::sleep(Duration::from_millis(1500));
+    phase.store(1, Ordering::Release);
+    barrier.wait();
+
+    let mut snap0 = ffi::OmniHashTelemetrySnapshot::default();
+    unsafe { ffi::omnihash_get_telemetry(&mut snap0) };
+    let t0 = Instant::now();
+    let dur = Duration::from_secs(seconds.max(5));
+
+    println!("----------------------------------------------------------------------------------------------------------");
+    println!(
+        "{:<6} | {:>10} | {:>9} | {:>10} | {:>10} | {:>7} | {:>7} | {:>6} | {:>8} | {:>6}",
+        "Sec",
+        "GPU BTC",
+        "CPU BTC",
+        "LTC Scrypt",
+        "L3 MemHard",
+        "CPU W*",
+        "GPU W",
+        "GPU C",
+        "GPU Clk",
+        "RAM %"
+    );
+    println!("----------------------------------------------------------------------------------------------------------");
+
+    let mut prev_g = 0u64;
+    let mut prev_c = 0u64;
+    let mut prev_l = 0u64;
+    let mut prev_m = 0u64;
+    let mut prev_t = t0;
+    let mut peak_temp = snap0.gpu_temp_c;
+    let mut min_gpu_clk = u32::MAX;
+    let mut max_gpu_clk = 0u32;
+    let mut max_total_w = 0.0f64;
+    let mut backoff_events = 0u32;
+    let mut pause_events = 0u32;
+    let mut cpu_w_acc = 0.0f64;
+    let mut gpu_w_acc = 0.0f64;
+    let mut ticks = 0u32;
+
+    if let Some(p) = csv_path {
+        if let Some(parent) = std::path::Path::new(p).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(p)
+        {
+            let _ = writeln!(
+                f,
+                "sec,gpu_btc_mhs,cpu_btc_mhs,ltc_scrypt_khs,l3_memhard_khs,cpu_est_w,gpu_nvml_w,gpu_temp_c,gpu_clk_mhz,cpu_util_pct,ram_used_pct,thermal_backoff"
+            );
+        }
+    }
+
+    let mut sec = 0u64;
+    while t0.elapsed() < dur {
+        let rem = dur.saturating_sub(t0.elapsed());
+        thread::sleep(rem.min(Duration::from_secs(1)));
+        sec += 1;
+
+        let now = Instant::now();
+        let dt = now.duration_since(prev_t).as_secs_f64().max(1e-3);
+        prev_t = now;
+
+        let mut snap = ffi::OmniHashTelemetrySnapshot::default();
+        unsafe { ffi::omnihash_get_telemetry(&mut snap) };
+
+        let g = gpu_sha_cnt.0.load(Ordering::Relaxed);
+        let c = cpu_sha_cnt.0.load(Ordering::Relaxed);
+        let l = cpu_ltc_cnt.0.load(Ordering::Relaxed);
+        let m = cpu_mem_cnt.0.load(Ordering::Relaxed);
+
+        let g_mhs = (g.saturating_sub(prev_g) as f64) / dt / 1e6;
+        let c_mhs = (c.saturating_sub(prev_c) as f64) / dt / 1e6;
+        let l_khs = (l.saturating_sub(prev_l) as f64) / dt / 1e3;
+        let m_khs = (m.saturating_sub(prev_m) as f64) / dt / 1e3;
+        prev_g = g;
+        prev_c = c;
+        prev_l = l;
+        prev_m = m;
+
+        if snap.gpu_telemetry_live {
+            peak_temp = peak_temp.max(snap.gpu_temp_c);
+            if snap.gpu_core_clock_mhz > 0 {
+                min_gpu_clk = min_gpu_clk.min(snap.gpu_core_clock_mhz);
+                max_gpu_clk = max_gpu_clk.max(snap.gpu_core_clock_mhz);
+            }
+            let over_soft = snap.gpu_temp_c >= (cfg.max_gpu_temp_c - 2.0);
+            let over_hard = snap.gpu_temp_c >= cfg.max_gpu_temp_c;
+            thermal_backoff.store(over_soft, Ordering::Relaxed);
+            thermal_pause.store(over_hard, Ordering::Relaxed);
+            if over_soft {
+                backoff_events += 1;
+            }
+            if over_hard {
+                pause_events += 1;
+            }
+        }
+        let tot_w = snap.cpu_power_watts + snap.gpu_power_watts;
+        max_total_w = max_total_w.max(tot_w);
+        cpu_w_acc += snap.cpu_power_watts;
+        gpu_w_acc += snap.gpu_power_watts;
+        ticks += 1;
+
+        println!(
+            "{:<6} | {:>7.2} MH | {:>6.2} MH | {:>7.2} kH | {:>7.2} kH | {:>6.1}W | {:>6.1}W | {:>5.1} | {:>5}MHz | {:>5.1}%",
+            sec,
+            g_mhs,
+            c_mhs,
+            l_khs,
+            m_khs,
+            snap.cpu_power_watts,
+            snap.gpu_power_watts,
+            snap.gpu_temp_c,
+            snap.gpu_core_clock_mhz,
+            snap.ram_used_pct
+        );
+
+        if let Some(p) = csv_path {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(
+                    f,
+                    "{},{:.4},{:.4},{:.4},{:.4},{:.2},{:.2},{:.1},{},{:.1},{:.1},{}",
+                    sec,
+                    g_mhs,
+                    c_mhs,
+                    l_khs,
+                    m_khs,
+                    snap.cpu_power_watts,
+                    snap.gpu_power_watts,
+                    snap.gpu_temp_c,
+                    snap.gpu_core_clock_mhz,
+                    snap.cpu_util_pct,
+                    snap.ram_used_pct,
+                    thermal_backoff.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
+
+    phase.store(2, Ordering::Release);
+    for h in handles {
+        let _ = h.join();
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-6);
+    let mut snap_end = ffi::OmniHashTelemetrySnapshot::default();
+    unsafe { ffi::omnihash_get_telemetry(&mut snap_end) };
+
+    let g_tot = gpu_sha_cnt.0.load(Ordering::Relaxed) as f64;
+    let c_tot = cpu_sha_cnt.0.load(Ordering::Relaxed) as f64;
+    let l_tot = cpu_ltc_cnt.0.load(Ordering::Relaxed) as f64;
+    let m_tot = cpu_mem_cnt.0.load(Ordering::Relaxed) as f64;
+
+    println!(
+        "\n=== Full-System Multi-Algorithm Stress Verdict ({:.2}s Elapsed) ===",
+        elapsed_s
+    );
+    println!(
+        "  1. Bitcoin SHA-256d (GPU OpenCL WG=32) : {:.2} MH/s",
+        (g_tot / elapsed_s) / 1e6
+    );
+    println!(
+        "  2. Bitcoin SHA-256d (CPU SHA-NI {}T)   : {:.2} MH/s",
+        btc_cpu_t,
+        (c_tot / elapsed_s) / 1e6
+    );
+    println!(
+        "  3. Litecoin Scrypt-1024-1-1 (CPU {}T)  : {:.2} kH/s (RFC 7914 Consensus PoW)",
+        ltc_cpu_t,
+        (l_tot / elapsed_s) / 1e3
+    );
+    println!(
+        "  4. L3 Scratchpad 2MiB+Blake2b (CPU {}T): {:.2} kH/s (RandomX-Class Mem Stress, NOT Monero Consensus)",
+        mem_cpu_t,
+        (m_tot / elapsed_s) / 1e3
+    );
+    let mean_cw = if ticks > 0 {
+        cpu_w_acc / (ticks as f64)
+    } else {
+        0.0
+    };
+    let mean_gw = if ticks > 0 {
+        gpu_w_acc / (ticks as f64)
+    } else {
+        0.0
+    };
+    println!(
+        "  Monitored Power  : Mean CPU {:.1} W (OS_TDP_ESTIMATE) + Mean GPU {:.1} W (NVML_SENSOR) = {:.1} W (Peak {:.1} W) != Total Wall Power",
+        mean_cw, mean_gw, mean_cw + mean_gw, max_total_w
+    );
+    println!(
+        "  GPU Thermals/Clk : Peak {:.1} C | End {:.1} C | Core Clock Range {}–{} MHz | SoftBackoff={} | HardPause={}",
+        peak_temp,
+        snap_end.gpu_temp_c,
+        if min_gpu_clk == u32::MAX { 0 } else { min_gpu_clk },
+        max_gpu_clk,
+        backoff_events,
+        pause_events
+    );
+    println!("==========================================================================================================");
 }
