@@ -28,6 +28,8 @@ pub struct MoneroJob {
     pub seed_hash_hex: String,
     pub height: u64,
     pub algo: String,
+    pub tari_merge_detected: bool,
+    pub tari_extra_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -255,6 +257,11 @@ fn parse_job_fields(obj: &str) -> Result<MoneroJob, String> {
 
     let (target64, effective_difficulty) = parse_xmr_target_hex(&target_hex)?;
     let height = extract_json_u64(obj, "height").unwrap_or(0);
+    let tari_extra_hex = extract_json_str(obj, "tari_rx")
+        .or_else(|| extract_json_str(obj, "tari_seed"))
+        .or_else(|| extract_json_str(obj, "mm_extra"));
+    let tari_merge_detected =
+        tari_extra_hex.is_some() || obj.contains("\"merge_mining\"") || obj.contains("\"tari\"");
 
     Ok(MoneroJob {
         job_id,
@@ -266,6 +273,8 @@ fn parse_job_fields(obj: &str) -> Result<MoneroJob, String> {
         seed_hash_hex,
         height,
         algo,
+        tari_merge_detected,
+        tari_extra_hex,
     })
 }
 
@@ -947,6 +956,13 @@ pub fn run_monero_pool_session_with_control(
                                         init_threads: caps.physical_cores.max(1),
                                     })?;
                                 stats.epoch_switches += 1;
+                                if job.tari_merge_detected && !quiet {
+                                    println!(
+                                        "[TARI AUXPOW READY] Job {} carries Tari (XTM) merge-mining metadata (extra={})",
+                                        job.job_id,
+                                        job.tari_extra_hex.as_deref().unwrap_or("present")
+                                    );
+                                }
                                 if !quiet {
                                     println!(
                                         "[EPOCH SWITCH] New seed={}.. | {} | Cache={:.1}ms Dataset={:.1}ms",
@@ -960,9 +976,14 @@ pub fn run_monero_pool_session_with_control(
                                     &ctrl,
                                     "INFO",
                                     format!(
-                                        "RandomX epoch switch -> seed={}.. ({})",
+                                        "RandomX epoch switch -> seed={}.. ({}){}",
                                         &job.seed_hash_hex[..16.min(job.seed_hash_hex.len())],
-                                        new_ctx.actual_mode_label()
+                                        new_ctx.actual_mode_label(),
+                                        if job.tari_merge_detected {
+                                            " [XTM AuxPoW]"
+                                        } else {
+                                            ""
+                                        }
                                     ),
                                 );
                                 if let Some(ref c) = ctrl {

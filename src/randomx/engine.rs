@@ -186,6 +186,17 @@ extern "C" {
         test_fast_if_available: bool,
         out_report: *mut OmniRxVerifyReport,
     ) -> i32;
+    fn omni_rx_check_or_grant_hugepages(
+        attempt_grant: bool,
+        out_msg: *mut c_char,
+        msg_cap: u32,
+    ) -> i32;
+}
+
+pub fn check_or_grant_hugepages(attempt_grant: bool) -> (i32, String) {
+    let mut buf = [0i8; 256];
+    let rc = unsafe { omni_rx_check_or_grant_hugepages(attempt_grant, buf.as_mut_ptr(), 256) };
+    (rc, cbuf_to_string(&buf))
 }
 
 pub fn cbuf_to_string(buf: &[c_char]) -> String {

@@ -220,7 +220,7 @@ fn render_header(f: &mut Frame, area: Rect, snap: &EngineSnapshot, state: &TuiSt
 
     let hdr = Line::from(vec![
         Span::styled(
-            " OmniHash v0.5.3 ",
+            " OmniHash v0.6.0 ",
             Style::default()
                 .bg(ACCENT_TEAL)
                 .fg(ratatui::style::Color::Black)
@@ -361,7 +361,7 @@ mod tests {
                 if scr == ScreenId::Overview && w >= 100 {
                     let buf = terminal.backend().buffer();
                     let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-                    assert!(text.contains("OmniHash v0.5.3"));
+                    assert!(text.contains("OmniHash v0.6.0"));
                     assert!(text.contains("BTC"));
                     assert!(text.contains("XMR"));
                 }

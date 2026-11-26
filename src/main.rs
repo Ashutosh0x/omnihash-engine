@@ -32,8 +32,8 @@ impl Drop for HardwareGuard {
 
 fn print_banner() {
     println!("==================================================================");
-    println!("  OmniHash-Engine v0.5.3 | Zero-Fee C++20 / OpenCL / RandomX / TUI");
-    println!("  Unified Persistent Mining, Intelligence, Verification & Wallets");
+    println!("  OmniHash-Engine v0.6.0 | Zero-Fee C++20 / OpenCL / RandomX / TUI");
+    println!("  Unified Persistent Mining, Fleet Control, SV2 & Macro Platform");
     println!("==================================================================");
 }
 
@@ -52,15 +52,26 @@ fn print_usage() {
     println!("                        [--btc-pool H:P --btc-user U --backup-btc-pool H:P]");
     println!("                        [--xmr-pool H:P --xmr-user U --backup-xmr-pool H:P]");
     println!("                        [--ltc-pool H:P --ltc-user U --backup-ltc-pool H:P] [--tls]");
-    println!("                        [--api-port PORT] [--reports-dir DIR]");
+    println!(
+        "                        [--api-port PORT] [--reports-dir DIR] [--proxy socks5://H:P]"
+    );
     println!("  stop                  Signal any active persistent `run-all` / TUI mining session to stop cleanly");
     println!("  explain-mining        Print step-by-step protocol explanation (SHA-256d, RandomX, Scrypt, Share vs Block)");
-    println!("  daemon [--port 9108]  Run local OpenMetrics (/metrics), JSON status (/api/v1/status) & read-only MCP (/mcp) server");
-    println!("  governor-eval         Evaluate deterministic safety, tariff & workload governor decision (--kwh-cost USD)");
-    println!("  export-ledger         Export tax-ready CSV ledger separating confirmed receipts vs estimates (--csv PATH)");
+    println!("  daemon                Run local OpenMetrics (/metrics), JSON status (/api/v1/status) & MCP 2025-11-25 (/mcp) server");
+    println!("                        [--port 9108] [--bind 127.0.0.1] [--token-env OMNIHASH_API_TOKEN] [--no-auth]");
+    println!(
+        "  governor-eval         Evaluate safety, live grid tariff & AI/PoW governor decision"
+    );
+    println!("                        [--kwh-cost USD] [--zone ERCOT|UK|CAISO|US_DEFAULT] [--ai-slot PORT] [--proxy URL]");
+    println!("  auto-tune             Pareto auto-tuner sweeping CPU threads + OpenCL WG + 15-20ms GPU batches -> profiles.toml");
+    println!("                        [--seconds N] [--out config/profiles.toml]");
+    println!("  fleet-poll            Poll CGMiner/LuxOS/Whatsminer ASIC TCP 4028, Braiins OS+ REST, LHM or Modbus PDU");
+    println!("                        [--host H:P] [--vendor cgminer|braiins|luxos|whatsminer] [--braiins-watts W --authorize-curtailment]");
+    println!("  sv2-test              Verify Stratum V2 Noise_NX_25519_ChaChaPoly_SHA256 loopback + optional Core Cluster Mempool RPC");
+    println!("  export-ledger         Export tax-ready CSV ledger separating confirmed receipts vs AuxPoW merged lots (--csv PATH)");
     println!("  hardware (or info)    Inspect CPU ISA, RAM, NVML GPU, OpenCL, RAPL, & sensors");
-    println!("  verify                Consensus & differential verification (SHA-256d 5-way + Blake2b + LTC Scrypt)");
-    println!("  randomx               Monero RandomX CPU engine (hardware|verify|benchmark|pool|stop|status|profitability|wallet|earnings|payout-history)");
+    println!("  verify                Consensus & differential verification (SHA-256d, Blake2b, LTC Scrypt, Etchash, Autolykos2)");
+    println!("  randomx               Monero RandomX CPU engine (hardware|enable-hugepages|verify|benchmark|pool|stop|status|profitability|wallet)");
     println!("  monero dashboard      Unified Monero RandomX miner hardware, wallet RPC & earnings dashboard");
     println!("  benchmark             Reproducible benchmark with barrier sync, median/stddev/min/max & power attribution");
     println!("                        [--compare-all] [--seconds N] [--runs R] [--threads auto|N] [--gpu] [--no-cpu]");
@@ -602,6 +613,77 @@ fn cmd_verify(info: &ffi::OmniHashHardwareInfo) -> Result<(), String> {
         );
     }
 
+    println!(
+        "[8] Official Vectors & Device Caps: Etchash (ECIP-1099), Autolykos2 & CUDA Parity..."
+    );
+    use platform::algo_plugin::{
+        Autolykos2Plugin, DeviceCapabilities, EtchashPlugin, MiningAlgorithm, PreflightStatus,
+    };
+    let mut tel = ffi::OmniHashTelemetrySnapshot::default();
+    unsafe {
+        ffi::omnihash_get_telemetry(&mut tel);
+    }
+    let free_vram = if tel.gpu_vram_free_bytes > 0 {
+        tel.gpu_vram_free_bytes
+    } else if info.opencl_max_alloc_bytes > 0 {
+        info.opencl_max_alloc_bytes
+    } else {
+        info.gpu_vram_bytes
+    };
+    let dev_caps = DeviceCapabilities {
+        device_id: ffi::cstr_to_string(&info.gpu_name),
+        free_vram_bytes: free_vram,
+        total_vram_bytes: info.gpu_vram_bytes,
+        has_sha_ni: info.has_sha_ni,
+        has_avx2: info.has_avx2,
+        has_aes_ni: randomx::engine::probe_hardware()
+            .map(|c| c.has_aes_ni)
+            .unwrap_or(false),
+        physical_cores: info.cpu_physical_cores.max(1) as usize,
+        is_cuda_capable: info.has_cuda_compiled,
+    };
+    let etc_plugin = EtchashPlugin;
+    etc_plugin.verify_consensus_vectors()?;
+    let etc_pre = etc_plugin.preflight(&dev_caps, 25_740_000);
+    let erg_plugin = Autolykos2Plugin;
+    erg_plugin.verify_consensus_vectors()?;
+    let erg_pre = erg_plugin.preflight(&dev_caps, 1_900_000);
+    println!(
+        "    PASS: Etchash DAG preflight ({:.2} GiB req) = {:?} | Autolykos2 ({:.2} GiB req) = {:?}",
+        (etc_plugin.required_memory_bytes(25_740_000) as f64) / (1024.0 * 1024.0 * 1024.0),
+        if matches!(etc_pre, PreflightStatus::BlockedInsufficientVram { .. }) {
+            "BlockedInsufficientVram"
+        } else {
+            "Eligible/Staged"
+        },
+        (erg_plugin.required_memory_bytes(1_900_000) as f64) / (1024.0 * 1024.0 * 1024.0),
+        if matches!(erg_pre, PreflightStatus::BlockedInsufficientVram { .. }) {
+            "BlockedInsufficientVram"
+        } else {
+            "Eligible/Staged"
+        }
+    );
+    let cuda_work = ffi::build_work_from_header80(
+        ffi::OMNI_ALGO_SHA256D,
+        ffi::OMNI_CPU_AUTO,
+        &genesis,
+        GENESIS_NONCE.wrapping_sub(16),
+        64,
+        target_be,
+    );
+    let mut cuda_res = ffi::OmniHashResult::default();
+    if unsafe { ffi::omnihash_execute_cuda_sha256d_batch(&cuda_work, &mut cuda_res) } {
+        if !cuda_res.target_found || cuda_res.winning_nonce != GENESIS_NONCE {
+            return Err("CUDA SHA-256d Block #0 nonce parity check failed".to_string());
+        }
+        println!("    PASS: Native CUDA SHA-256d kernel solved Genesis Block #0!");
+    } else {
+        println!(
+            "    INFO: Native CUDA SHA-256d not active in this build (reason={})",
+            ffi::cstr_to_string(&cuda_res.error_message)
+        );
+    }
+
     println!("\nALL CRYPTOGRAPHIC & DIFFERENTIAL CONSENSUS TESTS PASSED.");
     Ok(())
 }
@@ -682,7 +764,7 @@ fn cmd_benchmark_compare_all(
 ) {
     let bench_secs = seconds.max(2);
     println!("==========================================================================");
-    println!("  OmniHash v0.5.3 Unified Multi-Backend Benchmark & Parity Report");
+    println!("  OmniHash v0.6.0 Unified Multi-Backend Benchmark & Parity Report");
     println!(
         "  Duration/backend: {}s | CPU Threads: {} | GPU OpenCL: {} | Cost: ${:.4}/kWh",
         bench_secs,
@@ -1302,7 +1384,7 @@ fn run_all_headless(
 
     mining_engine::clear_global_stop_all();
     println!(
-        "[UNIFIED ORCHESTRATOR] Launching v0.5.3 `run-all` persistent mining & verification pipeline [Mode={}]...",
+        "[UNIFIED ORCHESTRATOR] Launching v0.6.0 `run-all` persistent mining & verification pipeline [Mode={}]...",
         if opts.dry_run {
             "DRY-RUN"
         } else if opts.device_mode == mining_engine::MiningDeviceMode::NoMining {
@@ -1585,11 +1667,16 @@ fn run_all_headless(
 }
 
 fn cmd_daemon(args: &[String]) {
+    let mut bind_ip = String::from("127.0.0.1");
     let mut port = 9108u16;
     let mut tok_env = Some("OMNIHASH_API_TOKEN".to_string());
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
+            "--bind" if i + 1 < args.len() => {
+                bind_ip = args[i + 1].clone();
+                i += 1;
+            }
             "--port" if i + 1 < args.len() => {
                 port = args[i + 1].parse().unwrap_or(9108);
                 i += 1;
@@ -1604,7 +1691,12 @@ fn cmd_daemon(args: &[String]) {
         i += 1;
     }
     let token = tok_env.and_then(|k| std::env::var(k).ok());
-    let mut d = match platform::server::LocalApiDaemon::spawn(port, token.clone(), None) {
+    let mut d = match platform::server::LocalApiDaemon::spawn_on_addr(
+        &bind_ip,
+        port,
+        token.clone(),
+        None,
+    ) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("[DAEMON ERROR] {}", e);
@@ -1612,7 +1704,8 @@ fn cmd_daemon(args: &[String]) {
         }
     };
     println!(
-        "[DAEMON] Listening on http://127.0.0.1:{} (Auth={}) -> GET /health, GET /metrics, GET /api/v1/status, POST /mcp",
+        "[DAEMON] Listening on http://{}:{} (Auth={} | MCP=2025-11-25) -> GET /health, GET /metrics, GET /api/v1/status, POST /mcp",
+        bind_ip,
         d.port,
         if token.is_some() { "Bearer Token" } else { "Loopback Open" }
     );
@@ -1629,18 +1722,76 @@ fn cmd_daemon(args: &[String]) {
 
 fn cmd_governor_eval(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig, args: &[String]) {
     let mut kwh = cfg.electricity_usd_per_kwh;
+    let mut zone = String::from("US_DEFAULT");
+    let mut proxy_override: Option<String> = None;
+    let mut ai_slot_port: Option<u16> = None;
+    let mut lhm_port: Option<u16> = None;
+    let mut wear_penalty_usd_hr = 0.0f64;
     let mut i = 2;
     while i < args.len() {
-        if args[i] == "--kwh-cost" && i + 1 < args.len() {
-            kwh = args[i + 1].parse().unwrap_or(kwh);
-            i += 1;
+        match args[i].as_str() {
+            "--kwh-cost" if i + 1 < args.len() => {
+                kwh = args[i + 1].parse().unwrap_or(kwh);
+                i += 1;
+            }
+            "--zone" if i + 1 < args.len() => {
+                zone = args[i + 1].clone();
+                i += 1;
+            }
+            "--proxy" if i + 1 < args.len() => {
+                proxy_override = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--ai-slot" if i + 1 < args.len() => {
+                ai_slot_port = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--lhm-port" if i + 1 < args.len() => {
+                lhm_port = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--wear-usd-hr" if i + 1 < args.len() => {
+                wear_penalty_usd_hr = args[i + 1].parse().unwrap_or(0.0);
+                i += 1;
+            }
+            _ => {}
         }
         i += 1;
     }
+
+    let env_proxy = adapters::configured_proxy_url();
+    let active_proxy = proxy_override.as_deref().or(env_proxy.as_deref());
+    let grid = adapters::energy::fetch_live_grid_spot(&zone, kwh, active_proxy);
+    let effective_kwh = grid.spot_usd_per_kwh;
+
     let mut t = ffi::OmniHashTelemetrySnapshot::default();
     unsafe {
         ffi::omnihash_get_telemetry(&mut t);
     }
+    let mut cpu_temp_c = 60.0f32;
+    if let Some(lp) = lhm_port {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], lp));
+        if let Ok(r) =
+            platform::power::poll_lhm_cpu_bridge(addr, std::time::Duration::from_millis(500))
+        {
+            if let Some(ct) = r.cpu_temp_c {
+                cpu_temp_c = ct as f32;
+            }
+            println!(
+                "[LHM BRIDGE] CPU Temp={:?}C Power={:?}W Provenance={}",
+                r.cpu_temp_c, r.cpu_package_watts, r.source_label
+            );
+        }
+    }
+
+    let ai_slot_ready = ai_slot_port.is_some_and(|p| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], p));
+        platform::governor::probe_local_ai_inference_slot(
+            addr,
+            std::time::Duration::from_millis(250),
+        )
+    });
+
     let mut pools = std::collections::HashSet::new();
     if let Some(ref p) = cfg.pool_host {
         pools.insert(p.clone());
@@ -1659,13 +1810,14 @@ fn cmd_governor_eval(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig, args: &
             min_dwell_time: std::time::Duration::from_secs(0),
             min_switch_gain_pct: 5.0,
         });
-    let cands = vec![
+    let mut cands = vec![
         platform::governor::WorkloadCandidate {
             kind: platform::governor::WorkloadKind::MineSha256d,
             target_host: cfg.pool_host.clone(),
             payout_address: cfg.pool_user.clone(),
             expected_gross_usd_per_hr: 0.0001,
             expected_wall_watts: 45.0,
+            wear_penalty_usd_hr,
             forecast_confidence: 1.0,
             source: "DETERMINISTIC",
         },
@@ -1675,18 +1827,252 @@ fn cmd_governor_eval(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig, args: &
             payout_address: None,
             expected_gross_usd_per_hr: 0.0016,
             expected_wall_watts: 38.0,
+            wear_penalty_usd_hr,
             forecast_confidence: 1.0,
             source: "DETERMINISTIC",
         },
     ];
+    if ai_slot_ready {
+        cands.push(platform::governor::WorkloadCandidate {
+            kind: platform::governor::WorkloadKind::AiInference {
+                model_id: format!("local-slot:{}", ai_slot_port.unwrap_or(8080)),
+            },
+            target_host: None,
+            payout_address: None,
+            expected_gross_usd_per_hr: 0.12,
+            expected_wall_watts: 48.0,
+            wear_penalty_usd_hr,
+            forecast_confidence: 0.90,
+            source: "LOCAL_AI_PROBE",
+        });
+    }
     let _ = info;
-    let dec = gov.decide(t.gpu_temp_c as f32, 60.0, kwh, &cands);
+    let dec = gov.decide(t.gpu_temp_c as f32, cpu_temp_c, effective_kwh, &cands);
     println!(
-        "[GOVERNOR] Decision={:?} | Net=${:.5}/hr | Tariff=${:.3}/kWh | Reason={}",
-        dec.chosen, dec.net_usd_per_hr, dec.spot_kwh_usd, dec.reason
+        "[GRID SPOT] Provider={} [{}] Zone={} Rate=${:.4}/kWh Carbon={:?}g/kWh Curtailment={} | {}",
+        grid.provider,
+        grid.provenance,
+        grid.zone,
+        grid.spot_usd_per_kwh,
+        grid.carbon_intensity_gco2_kwh,
+        grid.curtailment_recommended,
+        grid.note
+    );
+    println!(
+        "[GOVERNOR] Decision={:?} | Net=${:.5}/hr | Tariff=${:.4}/kWh | AI_Slot={} | Reason={}",
+        dec.chosen, dec.net_usd_per_hr, dec.spot_kwh_usd, ai_slot_ready, dec.reason
     );
     if !dec.safety_overrides_applied.is_empty() {
         println!("[GOVERNOR OVERRIDES] {:?}", dec.safety_overrides_applied);
+    }
+    println!("\n[2026 Regional Energy Tariffs Reference]");
+    for preset in adapters::energy::global_2026_regional_presets() {
+        println!(
+            "  {:<10} | {:<28} | ${:.3}/kWh | {}",
+            preset.id, preset.label, preset.typical_kwh_usd, preset.curtailment_note
+        );
+    }
+}
+
+fn cmd_auto_tune(info: &ffi::OmniHashHardwareInfo, cfg: &OmniConfig, args: &[String]) {
+    let mut seconds = 2u64;
+    let mut out_path = String::from("config/profiles.toml");
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seconds" if i + 1 < args.len() => {
+                seconds = args[i + 1].parse().unwrap_or(2);
+                i += 1;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_path = args[i + 1].clone();
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    match mep::run_pareto_auto_tune(info, cfg, seconds, Some(&out_path)) {
+        Ok(rep) => {
+            println!(
+                "[PARETO SUMMARY] Swept={} | BestThroughput={} ({:.2} MH/s @ {:.1} C) | BestEfficiency={} ({:.0} H/W @ {:.1} C)",
+                rep.points.len(),
+                rep.best_throughput.label,
+                rep.best_throughput.mean_hs / 1e6,
+                rep.best_throughput.gpu_temp_c,
+                rep.best_efficiency.label,
+                rep.best_efficiency.hash_per_watt,
+                rep.best_efficiency.gpu_temp_c
+            );
+            if let Some(p) = rep.saved_profile_path {
+                println!("[SAVED PARETO PROFILE] {}", p);
+            }
+        }
+        Err(e) => {
+            eprintln!("[AUTO-TUNE ERROR] {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_fleet_poll(args: &[String]) {
+    let mut host_port = String::from("127.0.0.1:4028");
+    let mut vendor = platform::fleet::AsicVendor::AntminerCgminer;
+    let mut braiins_watts: Option<u32> = None;
+    let mut authorize_curtailment = false;
+    let mut modbus_reg: Option<u16> = None;
+    let mut modbus_coil: Option<(u16, bool)> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => {
+                host_port = args[i + 1].clone();
+                i += 1;
+            }
+            "--vendor" if i + 1 < args.len() => {
+                vendor = match args[i + 1].to_ascii_lowercase().as_str() {
+                    "braiins" | "braiins_os" => platform::fleet::AsicVendor::BraiinsOsPlus,
+                    "luxos" => platform::fleet::AsicVendor::LuxOs,
+                    "whatsminer" | "btminer" => platform::fleet::AsicVendor::WhatsminerBtminer,
+                    "sealminer" => platform::fleet::AsicVendor::Sealminer,
+                    _ => platform::fleet::AsicVendor::AntminerCgminer,
+                };
+                i += 1;
+            }
+            "--braiins-watts" if i + 1 < args.len() => {
+                braiins_watts = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--authorize-curtailment" => authorize_curtailment = true,
+            "--modbus-read" if i + 1 < args.len() => {
+                modbus_reg = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--modbus-coil-off" if i + 1 < args.len() => {
+                modbus_coil = args[i + 1].parse().ok().map(|c| (c, false));
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let addr: std::net::SocketAddr = match host_port.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!(
+                "[FLEET ERROR] Expected IP:PORT for --host '{}': {}",
+                host_port, e
+            );
+            std::process::exit(1);
+        }
+    };
+    let timeout = std::time::Duration::from_millis(1200);
+    if let Some(reg) = modbus_reg {
+        match platform::power::modbus_tcp_read_holding_u16(addr, 1, reg, timeout) {
+            Ok(v) => println!("[MODBUS HOLDING] reg={} val={}", reg, v),
+            Err(e) => eprintln!("[MODBUS READ ERROR] {}", e),
+        }
+    }
+    if let Some((coil, on)) = modbus_coil {
+        match platform::power::modbus_tcp_write_coil_authorized(
+            addr,
+            1,
+            coil,
+            on,
+            authorize_curtailment,
+            timeout,
+        ) {
+            Ok(()) => println!("[MODBUS COIL] coil={} state={}", coil, on),
+            Err(e) => eprintln!("[MODBUS WRITE ERROR] {}", e),
+        }
+    }
+    if let Some(w) = braiins_watts {
+        match platform::fleet::send_braiins_power_target(addr, w, authorize_curtailment, timeout) {
+            Ok(msg) => println!("[BRAIINS OS+ REST] {}", msg),
+            Err(e) => eprintln!("[BRAIINS ERROR] {}", e),
+        }
+    }
+    if modbus_reg.is_none() && modbus_coil.is_none() && braiins_watts.is_none() {
+        match platform::fleet::poll_cgminer_asic("cli-asic", addr, vendor, timeout) {
+            Ok(t) => println!(
+                "[ASIC TELEMETRY] Vendor={} Hashrate={:.2} TH/s Power={} W Temp={:.1} C Accepted={}",
+                t.vendor.label(), t.hashrate_ths, t.power_watts, t.max_chip_temp_c, t.accepted_shares
+            ),
+            Err(e) => {
+                eprintln!("[ASIC POLL INFO] {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn cmd_sv2_test(args: &[String]) {
+    match platform::sv2_pool::run_local_sv2_noise_loopback_self_test() {
+        Ok(msg) => println!("[SV2 NOISE_NX PASS] {}", msg),
+        Err(e) => {
+            eprintln!("[SV2 TEST FAILED] {}", e);
+            std::process::exit(1);
+        }
+    }
+    let mut rpc_url: Option<String> = None;
+    let mut rpc_user: Option<String> = None;
+    let mut rpc_pass: Option<String> = None;
+    let mut socks_probe: Option<String> = None;
+    let mut proxy_url = adapters::configured_proxy_url();
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rpc-url" if i + 1 < args.len() => {
+                rpc_url = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--rpc-user" if i + 1 < args.len() => {
+                rpc_user = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--rpc-pass" if i + 1 < args.len() => {
+                rpc_pass = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--proxy" if i + 1 < args.len() => {
+                proxy_url = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--socks5-probe" if i + 1 < args.len() => {
+                socks_probe = Some(args[i + 1].clone());
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(url) = rpc_url {
+        match adapters::node_rpc::query_bitcoin_cluster_mempool_and_template(
+            &url,
+            rpc_user.as_deref(),
+            rpc_pass.as_deref(),
+        ) {
+            Ok(st) => println!(
+                "[CORE v30+ RPC] Url={} Reachable={} Chain={} Height={} Subversion={} MempoolTxs={} VSize={} MinFee={:.2} CoreV30IPC={} | {}",
+                st.rpc_url, st.reachable, st.chain, st.block_height, st.subversion, st.mempool_tx_count, st.mempool_vsize_bytes, st.mempool_min_fee_sat_vb, st.core_v30_ipc_eligible, st.note
+            ),
+            Err(e) => eprintln!("[CORE RPC INFO] {}", e),
+        }
+    }
+    if let Some(target) = socks_probe {
+        if let Some((h, p_str)) = target.rsplit_once(':') {
+            if let Ok(port) = p_str.parse::<u16>() {
+                match adapters::connect_tcp_with_optional_socks5(
+                    h,
+                    port,
+                    proxy_url.as_deref(),
+                    std::time::Duration::from_secs(3),
+                ) {
+                    Ok(_) => println!("[SOCKS5/TCP PASS] Connected to {}:{}", h, port),
+                    Err(e) => eprintln!("[SOCKS5/TCP INFO] {}", e),
+                }
+            }
+        }
     }
 }
 
@@ -1783,6 +2169,9 @@ fn main() {
         }
         "daemon" => cmd_daemon(&args),
         "governor-eval" => cmd_governor_eval(&info, &cfg, &args),
+        "auto-tune" => cmd_auto_tune(&info, &cfg, &args),
+        "fleet-poll" => cmd_fleet_poll(&args),
+        "sv2-test" => cmd_sv2_test(&args),
         "export-ledger" => cmd_export_ledger(&cfg, &args),
         "hardware" | "info" => cmd_hardware(&info),
         "verify" => {

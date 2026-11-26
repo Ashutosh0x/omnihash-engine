@@ -21,10 +21,11 @@
 // ============================================================================
 // OS-VERIFIED HTTPS CLIENT (WinHTTP with full strict TLS certificate checks)
 // ============================================================================
-extern "C" bool omnihash_https_get(
+extern "C" bool omnihash_https_get_with_proxy(
     const char* host,
     uint16_t port,
     const char* path,
+    const char* proxy_url,
     char* out_buf,
     uint32_t out_cap,
     uint32_t* out_len,
@@ -36,6 +37,7 @@ extern "C" bool omnihash_https_get(
 
 #ifdef _WIN32
     auto to_wide = [](const char* s) -> std::wstring {
+        if (!s) return L"";
         int needed = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
         if (needed <= 0) return L"";
         std::wstring w(static_cast<size_t>(needed), L'\0');
@@ -46,12 +48,14 @@ extern "C" bool omnihash_https_get(
 
     std::wstring w_host = to_wide(host);
     std::wstring w_path = to_wide(path);
+    const bool use_proxy = proxy_url && proxy_url[0] != '\0';
+    std::wstring w_proxy = to_wide(proxy_url);
 
     HINTERNET hSession = WinHttpOpen(
-        L"OmniHash-Engine/0.1",
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
+        L"OmniHash-Engine/0.6",
+        use_proxy ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        use_proxy ? w_proxy.c_str() : WINHTTP_NO_PROXY_NAME,
+        use_proxy ? L"<local>" : WINHTTP_NO_PROXY_BYPASS,
         0
     );
     if (!hSession) return false;
@@ -120,8 +124,23 @@ extern "C" bool omnihash_https_get(
     return ok && status_code >= 200 && status_code < 400;
 #else
     (void)port;
+    (void)proxy_url;
     return false;
 #endif
+}
+
+extern "C" bool omnihash_https_get(
+    const char* host,
+    uint16_t port,
+    const char* path,
+    char* out_buf,
+    uint32_t out_cap,
+    uint32_t* out_len,
+    int32_t* out_status
+) {
+    return omnihash_https_get_with_proxy(
+        host, port, path, nullptr, out_buf, out_cap, out_len, out_status
+    );
 }
 
 // ============================================================================

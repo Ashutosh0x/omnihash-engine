@@ -27,8 +27,10 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run strict Clippy lints
-        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Run strict Clippy lints (pure-std core & full TUI)
+        run: |
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run Rust unit and integration tests
         run: cargo test --all
@@ -39,3 +41,38 @@ jobs:
           cargo build --release
           .\target\release\omnihash-engine.exe verify
           .\target\release\omnihash-engine.exe randomx verify --no-fast
+          .\target\release\omnihash-engine.exe sv2-test
+
+  ubuntu-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install C++20 / OpenCL build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config ocl-icd-opencl-dev opencl-headers libssl-dev
+
+      - name: Install Rust stable with rustfmt & clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Clean CMake C++20 verification build
+        run: |
+          cmake -S . -B target/cmake_linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/cmake_linux --config Release -- -j"$(nproc)"
+
+      - name: Run strict Clippy lints & pure-std tests
+        run: |
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo test --no-default-features --all
+
+      - name: Run Release build & verify SV2 + crypto vectors
+        run: |
+          cargo build --release
+          ./target/release/omnihash-engine verify
+          ./target/release/omnihash-engine randomx verify --no-fast
+          ./target/release/omnihash-engine sv2-test

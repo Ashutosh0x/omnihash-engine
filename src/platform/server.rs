@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::adapters::json::parse_json;
 use crate::ffi;
 use crate::mining_engine::LiveMiningSnapshot;
+use crate::platform::fleet::AsicTelemetry;
 
 pub struct OmniMetricsSnapshot<'a> {
     pub worker_id: &'a str,
@@ -102,6 +103,60 @@ pub fn render_openmetrics(s: &OmniMetricsSnapshot<'_>) -> String {
         s.confirmed_balance_atomic
     );
 
+    out
+}
+
+pub fn render_openmetrics_with_asics(
+    s: &OmniMetricsSnapshot<'_>,
+    asics: &[AsicTelemetry],
+) -> String {
+    let mut out = render_openmetrics(s);
+    if !asics.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP omnihash_asic_hashrate_ths Fleet ASIC live hashrate in TH/s."
+        );
+        let _ = writeln!(out, "# TYPE omnihash_asic_hashrate_ths gauge");
+        let _ = writeln!(
+            out,
+            "# HELP omnihash_asic_power_watts Fleet ASIC power draw in watts."
+        );
+        let _ = writeln!(out, "# TYPE omnihash_asic_power_watts gauge");
+        let _ = writeln!(
+            out,
+            "# HELP omnihash_asic_j_per_th Fleet ASIC efficiency in J/TH."
+        );
+        let _ = writeln!(out, "# TYPE omnihash_asic_j_per_th gauge");
+        let _ = writeln!(
+            out,
+            "# HELP omnihash_asic_board_temp_celsius Fleet ASIC board max temperature in C."
+        );
+        let _ = writeln!(out, "# TYPE omnihash_asic_board_temp_celsius gauge");
+        for a in asics {
+            let id = escape_label(&a.unit_id);
+            let vend = escape_label(a.vendor.label());
+            let _ = writeln!(
+                out,
+                "omnihash_asic_hashrate_ths{{unit=\"{}\",vendor=\"{}\"}} {:.4}",
+                id, vend, a.hashrate_ths
+            );
+            let _ = writeln!(
+                out,
+                "omnihash_asic_power_watts{{unit=\"{}\"}} {:.2}",
+                id, a.power_watts
+            );
+            let _ = writeln!(
+                out,
+                "omnihash_asic_j_per_th{{unit=\"{}\"}} {:.2}",
+                id, a.j_per_th
+            );
+            let _ = writeln!(
+                out,
+                "omnihash_asic_board_temp_celsius{{unit=\"{}\"}} {:.2}",
+                id, a.max_chip_temp_c
+            );
+        }
+    }
     let _ = writeln!(out, "# EOF");
     out
 }
@@ -125,23 +180,62 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub fn handle_mcp_request(
     method: &str,
-    tool_name: Option<&str>,
+    tool_or_uri: Option<&str>,
     id_raw: &str,
     live: Option<&LiveMiningSnapshot>,
 ) -> String {
     match method {
+        "initialize" => format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}},\"resources\":{{}}}},\"serverInfo\":{{\"name\":\"omnihash-engine\",\"version\":\"0.6.0\"}}}}}}",
+            id_raw
+        ),
+        "resources/list" => format!(
+            concat!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"resources\":[",
+                "{{\"uri\":\"ui://omnihash/dashboard\",\"name\":\"OmniHash Telemetry Card (SEP-1865)\",\"mimeType\":\"text/html\",\"description\":\"Sandboxed real-time telemetry and hashprice summary HTML card.\"}}",
+                "]}}}}"
+            ),
+            id_raw
+        ),
+        "resources/read" => match tool_or_uri {
+            Some("ui://omnihash/dashboard") => {
+                let mut t = ffi::OmniHashTelemetrySnapshot::default();
+                unsafe {
+                    ffi::omnihash_get_telemetry(&mut t);
+                }
+                let html = format!(
+                    "<!doctype html><html><body style='font-family:monospace;background:#0e1419;color:#d6f0f0;padding:12px'><h3>OmniHash v0.6.0 Live Card</h3><p>CPU {:.1}% ({:.1}W est) | GPU {:.1}C {:.1}W | RAM {:.1}% | Hashrate {:.2} H/s</p></body></html>",
+                    t.cpu_util_pct,
+                    t.cpu_power_watts,
+                    t.gpu_temp_c,
+                    t.gpu_power_watts,
+                    t.ram_used_pct,
+                    live.map(|ms| ms.live_cpu_hashrate_hs + ms.live_gpu_hashrate_hs).unwrap_or(0.0)
+                );
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"contents\":[{{\"uri\":\"ui://omnihash/dashboard\",\"mimeType\":\"text/html\",\"text\":\"{}\"}}]}}}}",
+                    id_raw,
+                    escape_label(&html)
+                )
+            }
+            _ => format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"error\":{{\"code\":-32602,\"message\":\"Unknown resource URI\"}}}}",
+                id_raw
+            ),
+        },
         "tools/list" => format!(
             concat!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[",
                 "{{\"name\":\"omnihash_get_telemetry\",\"description\":\"Read live CPU/GPU sensors, temperatures, watts, and local live hashrates (read-only).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},",
                 "{{\"name\":\"omnihash_get_mining_proof\",\"description\":\"Read separated live mining job IDs, local hashes, submitted shares, and pool-confirmed acceptances.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},",
-                "{{\"name\":\"omnihash_get_watch_only_balances\",\"description\":\"Read confirmed watch-only wallet status (zero private-key access).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"asset\":{{\"type\":\"string\",\"enum\":[\"BTC\",\"LTC\",\"XMR\",\"ERG\",\"ETC\"]}}}}}}}},",
-                "{{\"name\":\"omnihash_explain_governor\",\"description\":\"Explain deterministic safety limits and non-custodial policy invariants.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}",
+                "{{\"name\":\"omnihash_get_watch_only_balances\",\"description\":\"Read confirmed watch-only wallet status across BTC/LTC/DOGE/XMR/XTM/ERG/ETC (zero private-key access).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"asset\":{{\"type\":\"string\",\"enum\":[\"BTC\",\"LTC\",\"DOGE\",\"XMR\",\"XTM\",\"ERG\",\"ETC\"]}}}}}}}},",
+                "{{\"name\":\"omnihash_get_hashprice_telemetry\",\"description\":\"Read BTC Hashprice ($/PH/s/day), halving countdown, and LTC+DOGE / XMR+XTM merge-mining summaries.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},",
+                "{{\"name\":\"omnihash_explain_governor\",\"description\":\"Explain deterministic safety limits, hysteresis rules, and non-custodial policy invariants.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}",
                 "]}}}}"
             ),
             id_raw
         ),
-        "tools/call" => match tool_name {
+        "tools/call" => match tool_or_uri {
             Some("omnihash_get_telemetry") => {
                 let mut t = ffi::OmniHashTelemetrySnapshot::default();
                 unsafe {
@@ -200,7 +294,11 @@ pub fn handle_mcp_request(
                 )
             }
             Some("omnihash_get_watch_only_balances") => format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Watch-only wallet isolation enforced; spend keys & transfer RPCs permanently blocked.\"}}],\"isError\":false}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Watch-only wallet isolation enforced (BTC/LTC/DOGE/XMR/XTM/ERG/ETC); spend keys & transfer RPCs permanently blocked.\"}}],\"isError\":false}}}}",
+                id_raw
+            ),
+            Some("omnihash_get_hashprice_telemetry") => format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"OmniHash v0.6.0 Epoch-5 telemetry: 3.125 BTC/blk until block 1,050,000; supports BTC Hashprice, LTC+DOGE AuxPoW, and XMR+XTM merge models.\"}}],\"isError\":false}}}}",
                 id_raw
             ),
             Some("omnihash_explain_governor") => format!(
@@ -237,8 +335,29 @@ impl LocalApiDaemon {
         auth_token: Option<String>,
         live_snap: Option<Arc<Mutex<LiveMiningSnapshot>>>,
     ) -> Result<Self, String> {
-        let listener = TcpListener::bind(("127.0.0.1", port))
-            .map_err(|e| format!("Failed binding local daemon on 127.0.0.1:{}: {}", port, e))?;
+        Self::spawn_on_addr("127.0.0.1", port, auth_token, live_snap)
+    }
+
+    /// Binds daemon to loopback `127.0.0.1` cleanly, or enforces mandatory strong Bearer token auth
+    /// when exposing a non-loopback `--bind` address (`P10` security hardening).
+    pub fn spawn_on_addr(
+        bind_ip: &str,
+        port: u16,
+        auth_token: Option<String>,
+        live_snap: Option<Arc<Mutex<LiveMiningSnapshot>>>,
+    ) -> Result<Self, String> {
+        let is_loopback = matches!(bind_ip.trim(), "127.0.0.1" | "::1" | "localhost");
+        if !is_loopback {
+            let tok_len = auth_token.as_deref().map(str::len).unwrap_or(0);
+            if tok_len < 12 {
+                return Err(format!(
+                    "DAEMON SECURITY BLOCK: Binding '{}' beyond loopback requires `--token` / OMNIHASH_API_TOKEN (>= 12 chars)",
+                    bind_ip
+                ));
+            }
+        }
+        let listener = TcpListener::bind((bind_ip.trim(), port))
+            .map_err(|e| format!("Failed binding local daemon on {}:{}: {}", bind_ip, port, e))?;
         let actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let _ = listener.set_nonblocking(true);
 
@@ -319,6 +438,7 @@ fn serve_one_http_request(
 
     let mut content_len = 0usize;
     let mut bearer: Option<String> = None;
+    let mut hdr_mcp_method: Option<String> = None;
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h).unwrap_or(0) == 0 {
@@ -331,6 +451,8 @@ fn serve_one_http_request(
         if let Some((k, v)) = tr.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse::<usize>().unwrap_or(0).min(65_536);
+            } else if k.eq_ignore_ascii_case("mcp-method") {
+                hdr_mcp_method = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("authorization") {
                 let vt = v.trim();
                 if let Some(tok) = vt
@@ -379,7 +501,7 @@ fn serve_one_http_request(
         ("GET", "/health") => (
             "HTTP/1.1 200 OK",
             "application/json",
-            "{\"status\":\"ok\",\"version\":\"0.5.3\"}".to_string(),
+            "{\"status\":\"ok\",\"version\":\"0.6.0\"}".to_string(),
         ),
         ("GET", "/metrics") => {
             let mut tel = ffi::OmniHashTelemetrySnapshot::default();
@@ -403,18 +525,21 @@ fn serve_one_http_request(
                 (0.0, 0, 0, 0, "IDLE".to_string())
             };
             let wall_w = (tel.gpu_power_watts + tel.cpu_power_watts) / 0.88;
-            let om = render_openmetrics(&OmniMetricsSnapshot {
-                worker_id: "omnihash-local",
-                algo: &algo,
-                hashrate_hs: hr,
-                gpu_temp_c: tel.gpu_temp_c,
-                wall_power_watts: wall_w,
-                shares_accepted_total: acc,
-                shares_rejected_total: rej,
-                shares_stale_total: stale,
-                confirmed_balance_atomic: 0,
-                asset_symbol: &algo,
-            });
+            let om = render_openmetrics_with_asics(
+                &OmniMetricsSnapshot {
+                    worker_id: "omnihash-local",
+                    algo: &algo,
+                    hashrate_hs: hr,
+                    gpu_temp_c: tel.gpu_temp_c,
+                    wall_power_watts: wall_w,
+                    shares_accepted_total: acc,
+                    shares_rejected_total: rej,
+                    shares_stale_total: stale,
+                    confirmed_balance_atomic: 0,
+                    asset_symbol: &algo,
+                },
+                &[],
+            );
             (
                 "HTTP/1.1 200 OK",
                 "application/openmetrics-text; version=1.0.0; charset=utf-8",
@@ -427,7 +552,7 @@ fn serve_one_http_request(
                 ffi::omnihash_get_telemetry(&mut tel);
             }
             let json = format!(
-                "{{\"version\":\"0.5.3\",\"cpu_util_pct\":{:.2},\"cpu_watts_est\":{:.2},\"gpu_temp_c\":{:.1},\"gpu_watts_nvml\":{:.2},\"ram_used_pct\":{:.2},\"live_hashrate_hs\":{:.2}}}",
+                "{{\"version\":\"0.6.0\",\"cpu_util_pct\":{:.2},\"cpu_watts_est\":{:.2},\"gpu_temp_c\":{:.1},\"gpu_watts_nvml\":{:.2},\"ram_used_pct\":{:.2},\"live_hashrate_hs\":{:.2}}}",
                 tel.cpu_util_pct,
                 tel.cpu_power_watts,
                 tel.gpu_temp_c,
@@ -442,16 +567,17 @@ fn serve_one_http_request(
         }
         ("POST", "/mcp") | ("POST", "/rpc") => {
             let jv = parse_json(&body);
-            let (method_str, tool_str, id_str) = match jv {
+            let (method_str, tool_or_uri, id_str) = match jv {
                 Ok(v) => {
                     let m = v
                         .get("method")
                         .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        .map(str::to_string)
+                        .or_else(|| hdr_mcp_method.clone())
+                        .unwrap_or_default();
                     let t = v
                         .get("params")
-                        .and_then(|p| p.get("name"))
+                        .and_then(|p| p.get("name").or_else(|| p.get("uri")))
                         .and_then(|x| x.as_str())
                         .map(str::to_string);
                     let id = v
@@ -461,10 +587,14 @@ fn serve_one_http_request(
                         .unwrap_or_else(|| "1".to_string());
                     (m, t, id)
                 }
-                Err(_) => ("".to_string(), None, "1".to_string()),
+                Err(_) => (hdr_mcp_method.unwrap_or_default(), None, "1".to_string()),
             };
-            let out =
-                handle_mcp_request(&method_str, tool_str.as_deref(), &id_str, snap_opt.as_ref());
+            let out = handle_mcp_request(
+                &method_str,
+                tool_or_uri.as_deref(),
+                &id_str,
+                snap_opt.as_ref(),
+            );
             ("HTTP/1.1 200 OK", "application/json", out)
         }
         _ => (

@@ -5,7 +5,10 @@
 
 #include "omnihash_bridge.h"
 #include <cuda_runtime.h>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 __constant__ static const uint32_t CU_SHA256_K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
@@ -109,4 +112,83 @@ __global__ void omnihash_cuda_sha256d_kernel(
     if (meets && atomicCAS(found_flag, 0u, 1u) == 0u) {
         *winning_nonce_out = host_nonce;
     }
+}
+
+extern "C" bool omnihash_execute_cuda_sha256d_batch(
+    const OmniHashWorkPayload* work,
+    OmniHashResult* result
+) {
+    if (!work || !result) return false;
+    std::memset(result, 0, sizeof(*result));
+    std::snprintf(result->backend_used, sizeof(result->backend_used), "CUDA_GPU_SHA256D");
+    if (work->max_nonces == 0) {
+        std::snprintf(result->error_message, sizeof(result->error_message), "max_nonces == 0");
+        return false;
+    }
+
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::snprintf(result->error_message, sizeof(result->error_message), "No CUDA device available");
+        return false;
+    }
+
+    uint32_t* d_mid = nullptr;
+    uint32_t* d_tail = nullptr;
+    uint32_t* d_tgt = nullptr;
+    uint32_t* d_found = nullptr;
+    uint32_t* d_win = nullptr;
+
+    auto cleanup = [&]() {
+        if (d_mid) cudaFree(d_mid);
+        if (d_tail) cudaFree(d_tail);
+        if (d_tgt) cudaFree(d_tgt);
+        if (d_found) cudaFree(d_found);
+        if (d_win) cudaFree(d_win);
+    };
+
+    if (cudaMalloc(&d_mid, 8 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&d_tail, 3 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&d_tgt, 8 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&d_found, sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&d_win, sizeof(uint32_t)) != cudaSuccess) {
+        cleanup();
+        std::snprintf(result->error_message, sizeof(result->error_message), "cudaMalloc failed");
+        return false;
+    }
+
+    cudaMemcpy(d_mid, work->midstate, 8 * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tail, work->tail12_words, 3 * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tgt, work->target_be, 8 * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    cudaMemset(d_found, 0, sizeof(uint32_t));
+    cudaMemset(d_win, 0, sizeof(uint32_t));
+
+    const uint32_t block = work->gpu_local_size >= 64 ? work->gpu_local_size : 256u;
+    const uint32_t grid = (work->max_nonces + block - 1u) / block;
+
+    auto t0 = std::chrono::steady_clock::now();
+    omnihash_cuda_sha256d_kernel<<<grid, block>>>(
+        d_mid, d_tail, work->start_nonce, work->max_nonces, d_tgt, d_found, d_win
+    );
+    cudaError_t sync_err = cudaDeviceSynchronize();
+    auto t1 = std::chrono::steady_clock::now();
+    if (sync_err != cudaSuccess) {
+        cleanup();
+        std::snprintf(result->error_message, sizeof(result->error_message), "%s", cudaGetErrorString(sync_err));
+        return false;
+    }
+
+    uint32_t h_found = 0;
+    uint32_t h_win = 0;
+    cudaMemcpy(&h_found, d_found, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&h_win, d_win, sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    cleanup();
+
+    result->ok = true;
+    result->hashes_completed = work->max_nonces;
+    result->elapsed_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()
+    );
+    result->target_found = (h_found != 0u);
+    result->winning_nonce = h_win;
+    return true;
 }

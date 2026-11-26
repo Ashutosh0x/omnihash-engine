@@ -1,8 +1,8 @@
 <div align="center">
 
-# OmniHash-Engine (`v0.5.3`)
+# OmniHash-Engine (`v0.6.0`)
 
-**Persistent Multi-Algorithm Mining Engine, Real-Time Ratatui Intelligence TUI, Pure-`std` Platform Core & C++20 / OpenCL / RandomX / CUDA Hardware Engine**
+**Zero-Fee Late-2026 PoW & AI/Grid Control Plane, Pure-`std` Stratum V2 Noise_NX + ASIC Fleet Engine, 13-Screen Ratatui TUI & C++20 / OpenCL / RandomX / Optional CUDA Runtime**
 
 [![Rust](https://img.shields.io/badge/Rust-2021%20(Zero--Crate%20Core)-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Ratatui](https://img.shields.io/badge/Ratatui-0.30.2%20%2B%20Crossterm%200.29-00BCD4?style=for-the-badge&logo=rust&logoColor=white)](https://ratatui.rs/)
@@ -29,7 +29,14 @@
 
 ## Overview
 
-**OmniHash-Engine (`v0.5.3`)** is a zero-fee (`0.00%` dev fee) unified persistent mining engine, systems monitor, live cryptocurrency intelligence platform, consensus verifier, and non-custodial watch-only wallet suite. Its core cryptography, FFI bridge, live pool/Stratum workers, platform governance/telemetry core, wallet guardrails, and HTTPS/WebSocket adapters compile with **pure `std` Rust (`0` external crates under `--no-default-features`)**, optionally paired with an interactive **13-screen `Ratatui 0.30.2` + `Crossterm 0.29.0` Terminal UI** (`default = ["tui"]`) and backed by an **ABI-checked C++20 / OpenCL / optional CUDA / `tevador/RandomX` native engine**:
+**OmniHash-Engine (`v0.6.0`)** is a zero-fee (`0.00%` dev fee) unified persistent mining engine, industrial ASIC/grid control plane, live cryptocurrency intelligence platform, consensus verifier, and non-custodial watch-only wallet suite. Its core cryptography, FFI bridge, live pool/Stratum V1 & V2 Noise_NX workers, platform governance/telemetry core, wallet guardrails, and HTTPS/WebSocket/SOCKS5 adapters compile with **pure `std` Rust (`0` external crates under `--no-default-features`)**, optionally paired with an interactive **13-screen `Ratatui 0.30.2` + `Crossterm 0.29.0` Terminal UI** (`default = ["tui"]`) and backed by an **ABI-checked C++20 / OpenCL / optional CUDA / `tevador/RandomX` native engine**:
+
+- **Late-2026 `P1`–`P12` Platform Upgrades (`v0.6.0`):**
+  - **`P1` Full Stratum V2 Noise_NX + Bitcoin Core v30+ IPC Readiness (`sv2_pool.rs`, `node_rpc.rs`, `sv2-test`):** Pure-`std` RFC 7748 `X25519` + RFC 8439 `ChaCha20-Poly1305` AEAD + `HKDF-SHA256` `Noise_NX_25519_ChaChaPoly_SHA256` encrypted SV2 framing, `SetupConnection` / `DeclareMiningJob`, plus read-only `getmempoolinfo`/`getblocktemplate` Cluster Mempool & Core v30+ audit.
+  - **`P2` Monero HugePages, P2Pool Tier Advisor & Tari (`XTM`) AuxPoW (`randomx_engine.cpp`, `randomx/mod.rs`, `randomx/pool.rs`):** `omni_rx_check_or_grant_hugepages` (Windows `SeLockMemoryPrivilege` LSA grant + Linux 1 GiB/2 MiB probe via `randomx enable-hugepages`), `P2Pool Main/Mini/Nano` tier recommendation (`recommend_p2pool_tier`), and CryptoNote `tari_rx`/`mm_extra` merge-mining detection.
+  - **`P3`–`P5` Industrial ASIC Fleet Control, Grid Arbitrage & Hybrid AI/PoW (`fleet.rs`, `energy.rs`, `power.rs`, `governor.rs`):** CGMiner/LuxOS/Whatsminer BTMiner TCP `4028` poller, gated Braiins OS+ REST wattage scaling, Modbus-TCP `0x03`/`0x05` PDU read/curtailment behind `--authorize-curtailment`, 2026 regional grid presets/TOU schedules (`ERCOT`, `UK`, `Finland`, `Paraguay`, etc.), and `WorkloadGovernor v2` (`wear_penalty_usd_hr` + `probe_local_ai_inference_slot`).
+  - **`P6`–`P9` Consensus Plugins, PawnIO/RAPL Telemetry, Merge Economics & Macro Explorer (`algo_plugin.rs`, `economics.rs`, `ledger.rs`, `blockchain.rs`):** `EtchashPlugin` (`ECIP-1099` Ep. 429 `4.35 GiB`) & `Autolykos2Plugin` (`Ep. 26` `6.77 GiB`) CPU consensus vectors while strictly enforcing 4 GiB GTX 1650 Ti `BlockedInsufficientVram`, optional CUDA SHA-256d launcher (`omnihash_execute_cuda_sha256d_batch`), `PawnIO`/LHM JSON bridge & Linux RAPL `sample_linux_rapl_watts`, BTC Hashprice (`$/PH/s/day`) + 2028 Epoch 6 `1.5625 BTC` stress model, `LTC + DOGE` & `XMR + XTM` AuxPoW economics/tax CSV lots, and halving `1,050,000` countdown.
+  - **`P10`–`P12` MCP `2025-11-25` + SEP-1865 UI, Watch Descriptors, SOCKS5h, Keep-Awake & Pareto Auto-Tuner (`server.rs`, `guard.rs`, `wallet.rs`, `mep.rs`, `.github/workflows/ci.yml`):** Stateless `Mcp-Method` HTTP transport + `ui://omnihash/dashboard` HTML card + LAN Bearer enforcement (`--bind`), BIP-380 `wpkh`/`tr`/`wsh` descriptor validation, `Dogecoin` (`DOGE`) + `Tari` (`XTM`) watch-only formats, pure-`std` `SOCKS5h` & WinHTTP proxy support, Win32 `SetThreadExecutionState` keep-awake during `--continuous`, `auto-tune` Pareto sweep + 15–20 ms GPU batch sizing, and dual `windows-latest` + `ubuntu-latest` CI.
 
 - **Persistent Overnight Mining & Unified Supervisor (`v0.5.2`–`v0.5.3` — `run-all --continuous`, `stop`, `src/mining_engine.rs`):**
   - Upgrades `omnihash-engine run-all` into a persistent multi-coin mining supervisor (`--continuous`, `--wallet-config <PATH>`, `--pool-config <PATH>`, `--threads auto|N`, `--memory-limit auto|PCT`, `--gpu auto|on|off`, `--monitor-interval <SECS>`) alongside `omnihash-engine stop` and native Win32/POSIX Ctrl+C signal handling.
@@ -250,7 +257,7 @@ cargo build --release
 ## CLI Command Reference
 
 ```powershell
-# Persistent Multi-Algorithm Mining & 13-Screen Intelligence TUI (v0.5.3)
+# Persistent Multi-Algorithm Mining & 13-Screen Intelligence TUI (v0.6.0)
 .\target\release\omnihash-engine.exe tui
 .\target\release\omnihash-engine.exe run-all --continuous --authorize --wallet-config config/wallets.toml --pool-config config/pools.toml
 .\target\release\omnihash-engine.exe run-all --tui --continuous --authorize
@@ -260,22 +267,29 @@ cargo build --release
 .\target\release\omnihash-engine.exe run-all --gpu-only --max-temp 80 --reports-dir reports/mining
 .\target\release\omnihash-engine.exe stop                            # Signal active persistent `run-all` / TUI session to stop cleanly
 .\target\release\omnihash-engine.exe benchmark --compare-all --seconds 5  # Scalar vs AVX2 vs SHA-NI vs OpenCL GPU vs RandomX CPU + parity check
+.\target\release\omnihash-engine.exe auto-tune --seconds 2 --out config/profiles.toml  # Pareto CPU/GPU WG + 15-20ms GPU batch optimizer
 .\target\release\omnihash-engine.exe explain-mining                  # Plain-English PoW share/job/target/confirmation architecture guide
 
-# Pure-std Platform Operations: Daemon (/metrics /api/v1/status /mcp), Governor & Ledger (v0.5.1)
-.\target\release\omnihash-engine.exe daemon --port 9108              # Localhost HTTP OpenMetrics + read-only /mcp server
-.\target\release\omnihash-engine.exe governor-eval --kwh-cost 0.12   # Evaluate deterministic-guarded workload/curtailment decision
-.\target\release\omnihash-engine.exe export-ledger --out reports/mining/ledger.csv --kwh-cost 0.12
+# Pure-std Platform Operations: SV2 Noise_NX, Fleet Control, Daemon (MCP 2025-11-25), Governor & Ledger
+.\target\release\omnihash-engine.exe sv2-test                        # Verify Stratum V2 Noise_NX_25519_ChaChaPoly_SHA256 loopback + optional Core RPC
+.\target\release\omnihash-engine.exe fleet-poll --host 192.168.1.50:4028 --vendor cgminer  # Read-only ASIC poller / gated Braiins & Modbus PDU
+.\target\release\omnihash-engine.exe daemon --bind 127.0.0.1 --port 9108  # OpenMetrics (/metrics), JSON status & MCP 2025-11-25 (/mcp + SEP-1865 UI)
+.\target\release\omnihash-engine.exe governor-eval --zone ERCOT --kwh-cost 0.12  # Grid arbitrage + local AI inference + wear-cost governor
+.\target\release\omnihash-engine.exe export-ledger --csv reports/mining/tax_ledger.csv  # Tax CSV separating CONFIRMED vs AUXPOW_MERGED_LOT
 
-# Consensus check: SHA-256d (5 backends), Blake2b-256, RFC 7914 Scrypt & Litecoin Block #0 (CPU+GPU)
+# Consensus check: SHA-256d (5 backends), Blake2b-256, RFC 7914 Scrypt, LTC Block #0, Etchash, Autolykos2 & CUDA parity
 .\target\release\omnihash-engine.exe verify
 
-# Monero RandomX subsystem (hardware probe, 19/19 consensus check, Fast/Light bench, local pool sim, profitability)
+# Monero RandomX subsystem (hardware probe, HugePages grant helper, consensus check, bench, local pool sim, profitability)
 .\target\release\omnihash-engine.exe randomx hardware
+.\target\release\omnihash-engine.exe randomx enable-hugepages        # Probe or grant SeLockMemoryPrivilege (Admin) / Linux 2MiB+1GiB HugePages
 .\target\release\omnihash-engine.exe randomx verify
 .\target\release\omnihash-engine.exe randomx benchmark --threads 6 --mode fast --seconds 5 --runs 3 --csv reports/RANDOMX_BENCHMARK_RESULTS.csv
-.\target\release\omnihash-engine.exe randomx pool --local-test
+.\target\release\omnihash-engine.exe randomx pool --local-test --p2pool-tier auto
 .\target\release\omnihash-engine.exe randomx profitability --hashrate 1135.56 --watts 32.68 --network-diff 773000000000 --xmr-usd 500 --offline
+
+# Multi-Chain Watch-Only Wallets (BTC/XMR/LTC/DOGE/XTM/ERG/ETC + BIP-380 Descriptors)
+.\target\release\omnihash-engine.exe wallet validate-descriptor "wpkh([d34db33f/84h/0h/0h]xpub6CUGRUonZSQ4TWtTMmzXdrXDtypWKiKp/0/*)"
 
 # Monero read-only watch-only wallet & unified dashboard (spend/view/seed keys strictly rejected)
 .\target\release\omnihash-engine.exe wallet monero connect --address <PUBLIC_XMR_ADDR> --wallet-rpc http://127.0.0.1:18082/json_rpc --rpc-user ro --rpc-pass-env OMNIHASH_XMR_RPC_PASS
@@ -312,6 +326,7 @@ cargo build --release
 
 | Report | Contents |
 | :--- | :--- |
+| [V060_P1_P12_IMPROVEMENT_REPORT.md](reports/V060_P1_P12_IMPROVEMENT_REPORT.md) | `v0.6.0` `P1`–`P12` Late-2026 Architecture, SV2 Noise_NX, Fleet/Modbus Control, Etchash/Autolykos2, MCP 2025-11-25, Pareto Auto-Tuner & empirical benchmarks |
 | [V053_OVERNIGHT_AND_BENCHMARK_REPORT.md](reports/V053_OVERNIGHT_AND_BENCHMARK_REPORT.md) | `v0.5.3` Persistent supervisor, single-instance lock, OS Ctrl+C/`stop`, `--compare-all` benchmark ledger, GPU yield fix & `34/34` + `8/8` verification |
 | [V051_LIVE_MINING_AND_PLATFORM_REPORT.md](reports/V051_LIVE_MINING_AND_PLATFORM_REPORT.md) | `v0.5.1` Unified `run-all` live mining orchestrator, work-proof dashboard, `WSAPoll` Stratum fix & `platform` core |
 | [V050_TUI_ARCHITECTURE_AND_VERIFICATION.md](reports/V050_TUI_ARCHITECTURE_AND_VERIFICATION.md) | `v0.5.0` 13-screen Ratatui TUI, per-core telemetry ABI, live Kraken WS/explorer checks & dual-feature isolation |

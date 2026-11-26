@@ -48,7 +48,7 @@ pub fn render_headless_dashboard_string(
 ) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("====================================================================\n");
-    out.push_str("                 OMNIHASH ENGINE v0.5.3\n");
+    out.push_str("                 OMNIHASH ENGINE v0.6.0\n");
     out.push_str("                 LIVE MINING OPERATIONS\n");
     out.push_str("====================================================================\n\n");
 

@@ -18,8 +18,11 @@ pub const DEFAULT_PAYOUT_HISTORY_PATH: &str = "omnihash_payouts.toml";
 /// Spend, transfer, signing, and private-key export methods are permanently excluded.
 pub const ALLOWED_READONLY_RPC_METHODS: &[&str] = &[
     "getblockchaininfo",
+    "getmempoolinfo",
+    "getblocktemplate",
     "getnetworkinfo",
     "getwalletinfo",
+    "getbalances",
     "getaddressinfo",
     "listtransactions",
     "gettransaction",
@@ -39,6 +42,8 @@ pub enum NetworkKind {
     Ergo,
     Litecoin,
     EthereumClassic,
+    Dogecoin,
+    Tari,
 }
 
 impl NetworkKind {
@@ -51,8 +56,10 @@ impl NetworkKind {
             "etc" | "ethereum-classic" | "ethereum_classic" | "ethclassic" => {
                 Ok(Self::EthereumClassic)
             }
+            "doge" | "dogecoin" => Ok(Self::Dogecoin),
+            "xtm" | "tari" | "minotari" => Ok(Self::Tari),
             other => Err(format!(
-                "Unsupported network '{}'. Supported: btc, xmr, erg, ltc, etc",
+                "Unsupported network '{}'. Supported: btc, xmr, erg, ltc, etc, doge, xtm",
                 other
             )),
         }
@@ -65,6 +72,8 @@ impl NetworkKind {
             Self::Ergo => "erg",
             Self::Litecoin => "ltc",
             Self::EthereumClassic => "etc",
+            Self::Dogecoin => "doge",
+            Self::Tari => "xtm",
         }
     }
 
@@ -75,16 +84,20 @@ impl NetworkKind {
             Self::Ergo => "Ergo (ERG)",
             Self::Litecoin => "Litecoin (LTC)",
             Self::EthereumClassic => "Ethereum Classic (ETC)",
+            Self::Dogecoin => "Dogecoin (DOGE)",
+            Self::Tari => "MinoTari (XTM)",
         }
     }
 
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; 7] {
         [
             Self::Bitcoin,
             Self::Monero,
             Self::Ergo,
             Self::Litecoin,
             Self::EthereumClassic,
+            Self::Dogecoin,
+            Self::Tari,
         ]
     }
 }
@@ -198,12 +211,33 @@ pub fn evaluate_network_mining_support(
                 hardware_verified: vram_ok,
                 enabled_for_mining: impl_ok && vram_ok,
                 summary: format!(
-                    "BLOCKED / UNVERIFIED (Etchash NOT IMPLEMENTED; GPU free VRAM {} MiB < ~3950 MiB DAG guard)",
+                    "BLOCKED / UNVERIFIED (Etchash 2026 ~4.45 GiB DAG; GPU free VRAM {} MiB < DAG guard)",
                     free_vram / (1024 * 1024)
                 ),
             }
         }
+        NetworkKind::Dogecoin => HardwareMiningSupport {
+            network,
+            miner_implemented: true,
+            hardware_verified: true,
+            enabled_for_mining: true,
+            summary:
+                "AUX_POW (Merged with Litecoin Scrypt-1024-1-1; ~80-86% of Scrypt pool revenue)"
+                    .to_string(),
+        },
+        NetworkKind::Tari => HardwareMiningSupport {
+            network,
+            miner_implemented: true,
+            hardware_verified: hw.system_ram_bytes >= 512 * 1024 * 1024,
+            enabled_for_mining: hw.system_ram_bytes >= 512 * 1024 * 1024,
+            summary: "AUX_POW (Merged with Monero RandomX rx/0 zero-wattage TariRx)".to_string(),
+        },
     }
+}
+
+/// Validates a non-custodial Bitcoin watch-only BIP-380/386 output descriptor (`wpkh`, `tr`, `wsh`).
+pub fn validate_btc_watchonly_descriptor(descriptor: &str) -> Result<String, String> {
+    crate::platform::guard::validate_watchonly_descriptor(descriptor)
 }
 
 #[derive(Debug, Clone)]
@@ -393,18 +427,16 @@ fn keccak_f1600(state: &mut [u64; 25]) {
     }
 }
 
-/// Original Keccak-256 (0x01 domain separator), used by Monero Base58 & Ethereum/ETC EIP-55.
-pub fn keccak256(data: &[u8]) -> [u8; 32] {
-    const RATE: usize = 136;
+fn keccak_absorb_squeeze(data: &[u8], rate: usize, out: &mut [u8]) {
     let mut state = [0u64; 25];
-    let mut block = [0u8; RATE];
+    let mut block = [0u8; 200];
     let mut offset = 0usize;
 
     for &byte in data {
         block[offset] = byte;
         offset += 1;
-        if offset == RATE {
-            for i in 0..(RATE / 8) {
+        if offset == rate {
+            for i in 0..(rate / 8) {
                 state[i] ^= u64::from_le_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
             }
             keccak_f1600(&mut state);
@@ -412,18 +444,31 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
         }
     }
 
-    block[offset..RATE].fill(0);
+    block[offset..rate].fill(0);
     block[offset] = 0x01;
-    block[RATE - 1] |= 0x80;
-    for i in 0..(RATE / 8) {
+    block[rate - 1] |= 0x80;
+    for i in 0..(rate / 8) {
         state[i] ^= u64::from_le_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
     }
     keccak_f1600(&mut state);
 
-    let mut out = [0u8; 32];
-    for i in 0..4 {
-        out[i * 8..i * 8 + 8].copy_from_slice(&state[i].to_le_bytes());
+    for (i, chunk) in out.chunks_mut(8).enumerate() {
+        let bytes = state[i].to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
     }
+}
+
+/// Original Keccak-256 (0x01 domain separator), used by Monero Base58 & Ethereum/ETC EIP-55.
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    keccak_absorb_squeeze(data, 136, &mut out);
+    out
+}
+
+/// Original Keccak-512 (0x01 domain separator), used by Ethash/Etchash header seed & mix digest.
+pub fn keccak512(data: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    keccak_absorb_squeeze(data, 72, &mut out);
     out
 }
 
@@ -1041,6 +1086,60 @@ fn validate_strict_target(
                 }
             }
             Ok(("EVM Account (EIP-55 Checksummed)".to_string(), warnings))
+        }
+        NetworkKind::Dogecoin => {
+            let decoded = base58_decode(addr)?;
+            if decoded.len() != 25 {
+                return Err(format!(
+                    "Invalid Dogecoin Base58Check length {} (expected 25 bytes)",
+                    decoded.len()
+                ));
+            }
+            let checksum = stratum::sha256d_bytes(&decoded[..21]);
+            if checksum[..4] != decoded[21..25] {
+                return Err("Dogecoin Base58Check checksum mismatch".to_string());
+            }
+            let ver = decoded[0];
+            let kind = match (env, ver) {
+                (NetworkEnv::Mainnet, 0x1e) => "Dogecoin Base58Check P2PKH Mainnet (D...)",
+                (NetworkEnv::Mainnet, 0x16) => "Dogecoin Base58Check P2SH Mainnet (9../A..)",
+                (NetworkEnv::Testnet | NetworkEnv::Stagenet | NetworkEnv::Regtest, 0x71) => {
+                    "Dogecoin Base58Check P2PKH Testnet"
+                }
+                (NetworkEnv::Testnet | NetworkEnv::Stagenet | NetworkEnv::Regtest, 0xc4) => {
+                    "Dogecoin Base58Check P2SH Testnet"
+                }
+                _ => {
+                    return Err(format!(
+                        "Version byte 0x{:02x} invalid for Dogecoin {}",
+                        ver,
+                        env.code()
+                    ))
+                }
+            };
+            Ok((kind.to_string(), warnings))
+        }
+        NetworkKind::Tari => {
+            if addr.len() < 32 {
+                return Err("MinoTari (XTM) public address/pubkey too short".to_string());
+            }
+            if addr.len() == 66 && addr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok((
+                    "MinoTari (XTM) Compressed Ristretto Public Key".to_string(),
+                    warnings,
+                ));
+            }
+            // Base58 Tari address (typical length 42-105 chars, versioned network + features + keys + DammSum)
+            if addr.len() >= 42 && addr.len() <= 115 && base58_decode(addr).is_ok() {
+                return Ok((
+                    format!("MinoTari (XTM) Base58 Watch-Only Address ({})", env.code()),
+                    warnings,
+                ));
+            }
+            Err(
+                "Invalid MinoTari (XTM) watch-only Base58 address or 66-hex compressed pubkey"
+                    .to_string(),
+            )
         }
     }
 }
@@ -1863,7 +1962,7 @@ pub fn print_wallet_usage() {
     println!("Wallet Commands (Non-Custodial Multi-Chain Payout Manager):");
     println!("  omnihash-engine wallet list [--config PATH]");
     println!(
-        "  omnihash-engine wallet add --network <btc|xmr|erg|ltc|etc> [--env mainnet|testnet|stagenet|regtest]"
+        "  omnihash-engine wallet add --network <btc|xmr|erg|ltc|etc|doge|xtm> [--env mainnet|testnet|stagenet|regtest]"
     );
     println!(
         "                           --address <ADDR> [--pool HOST:PORT] [--worker NAME] [--tls]"
@@ -1873,6 +1972,7 @@ pub fn print_wallet_usage() {
     );
     println!("                           [--rpc-cookie PATH] [--config PATH]");
     println!("  omnihash-engine wallet validate --network <net> [--env <env>] <ADDRESS>");
+    println!("  omnihash-engine wallet validate-descriptor <wpkh(...)|tr(...)|wsh(...)>");
     println!("  omnihash-engine wallet status [--network <net>] [--env <env>] [--txid TXID] [--config PATH]");
     println!("  omnihash-engine wallet test [--rpc-url URL] [--live-lookup]");
     println!("  omnihash-engine wallet payout-history [--network <net>] [--env <env>] [--lookup-txid TXID]");
@@ -2047,6 +2147,23 @@ pub fn handle_wallet_command(args: &[String], hw: &ffi::OmniHashHardwareInfo) {
                     std::process::exit(1);
                 });
             cmd_wallet_validate(&addr, net, env, hw);
+        }
+        "validate-descriptor" | "descriptor" => {
+            let desc = address
+                .or_else(|| positional.first().cloned())
+                .unwrap_or_else(|| {
+                    eprintln!(
+                        "[ERROR] Descriptor argument is required (e.g., wpkh(...) or tr(...))"
+                    );
+                    std::process::exit(1);
+                });
+            match validate_btc_watchonly_descriptor(&desc) {
+                Ok(summary) => println!("[PASS] Watch-only descriptor valid: {}", summary),
+                Err(e) => {
+                    eprintln!("[REJECTED] {}", e);
+                    std::process::exit(2);
+                }
+            }
         }
         "status" => cmd_wallet_status(
             &cfg_path,

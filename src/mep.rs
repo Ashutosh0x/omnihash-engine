@@ -1666,3 +1666,215 @@ pub fn run_concurrent_max_stress(
     );
     println!("==========================================================================================================");
 }
+
+/// Compute OpenCL/CUDA nonce batch size targeting ~15–20 ms kernel launches so UI/display compositor
+/// frames remain jitter-free while preserving near-peak GPU throughput (`P12`).
+pub fn auto_gpu_batch_for_target_ms(observed_hs: f64, algo: u32, target_ms: f64) -> u32 {
+    let ms = target_ms.clamp(15.0, 20.0);
+    let raw = ((observed_hs.max(1_000.0) * ms) / 1000.0).round() as u64;
+    let aligned = ((raw / 1024).max(1)) * 1024;
+    match algo {
+        OMNI_ALGO_SCRYPT => (aligned as u32).clamp(1_024, 65_536),
+        OMNI_ALGO_BLAKE2B => (aligned as u32).clamp(65_536, 16_777_216),
+        _ => (aligned as u32).clamp(65_536, 33_554_432),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParetoTunePoint {
+    pub label: String,
+    pub cpu_threads: usize,
+    pub gpu_enabled: bool,
+    pub gpu_wg_size: u32,
+    pub gpu_batch_nonces: u32,
+    pub mean_hs: f64,
+    pub mean_watts: f64,
+    pub hash_per_watt: f64,
+    pub gpu_temp_c: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParetoTuneReport {
+    pub best_throughput: ParetoTunePoint,
+    pub best_efficiency: ParetoTunePoint,
+    pub points: Vec<ParetoTunePoint>,
+    pub saved_profile_path: Option<String>,
+}
+
+/// Sweep physical/SMT thread counts and GPU work-group sizes, auto-calibrating 15–20 ms batches
+/// to identify the Pareto-optimal throughput (`H/s`) & energy-efficiency (`H/W`) profiles (`P12`).
+pub fn run_pareto_auto_tune(
+    info: &OmniHashHardwareInfo,
+    cfg: &OmniConfig,
+    seconds_per_point: u64,
+    out_profile_path: Option<&str>,
+) -> Result<ParetoTuneReport, String> {
+    let step_ms = seconds_per_point.clamp(1, 10) * 1000;
+    let phys = info.cpu_physical_cores.max(1) as usize;
+    let logi = info.cpu_logical_cores.max(phys as u32) as usize;
+    let mut thread_candidates = vec![1usize, phys / 2, phys, logi];
+    thread_candidates.retain(|&t| t >= 1 && t <= logi);
+    thread_candidates.sort_unstable();
+    thread_candidates.dedup();
+
+    let mut points = Vec::new();
+    println!(
+        "\n[PARETO AUTO-TUNER v0.6.0] Sweeping CPU SHA-NI threads {:?}{} ({}s/point)...",
+        thread_candidates,
+        if info.has_opencl_gpu {
+            " + OpenCL GPU WG sizes [32, 64, 128]"
+        } else {
+            ""
+        },
+        seconds_per_point.clamp(1, 10)
+    );
+
+    for &tc in &thread_candidates {
+        let s = run_timed_workload_opts(
+            &format!("pareto_cpu_{}t", tc),
+            OMNI_ALGO_SHA256D,
+            OMNI_CPU_AUTO,
+            tc,
+            false,
+            32,
+            1,
+            0,
+            step_ms,
+            250,
+            cfg.max_gpu_temp_c,
+            cfg.electricity_usd_per_kwh,
+            true,
+            false,
+        );
+        let h_w = if s.total_watts > 0.1 {
+            s.hashrate_hs / s.total_watts
+        } else {
+            0.0
+        };
+        println!(
+            "  CPU {:>2}T          | {:>8.2} MH/s | {:>5.1} W | {:>10.0} H/W | GPU {:.1} C",
+            tc,
+            s.hashrate_hs / 1e6,
+            s.total_watts,
+            h_w,
+            s.gpu_temp_end_c
+        );
+        points.push(ParetoTunePoint {
+            label: format!("cpu-{}t", tc),
+            cpu_threads: tc,
+            gpu_enabled: false,
+            gpu_wg_size: 0,
+            gpu_batch_nonces: 0,
+            mean_hs: s.hashrate_hs,
+            mean_watts: s.total_watts,
+            hash_per_watt: h_w,
+            gpu_temp_c: s.gpu_temp_end_c,
+        });
+    }
+
+    if info.has_opencl_gpu {
+        let mut calibrated_batch = 8_388_608u32;
+        for &wg in &[32u32, 64, 128] {
+            let s = run_timed_workload_opts(
+                &format!("pareto_gpu_wg{}", wg),
+                OMNI_ALGO_SHA256D,
+                OMNI_CPU_AUTO,
+                0,
+                true,
+                wg,
+                1,
+                calibrated_batch,
+                step_ms,
+                250,
+                cfg.max_gpu_temp_c,
+                cfg.electricity_usd_per_kwh,
+                true,
+                false,
+            );
+            calibrated_batch = auto_gpu_batch_for_target_ms(s.hashrate_hs, OMNI_ALGO_SHA256D, 18.0);
+            let h_w = if s.total_watts > 0.1 {
+                s.hashrate_hs / s.total_watts
+            } else {
+                0.0
+            };
+            println!(
+                "  GPU OpenCL WG={:<3} | {:>8.2} MH/s | {:>5.1} W | {:>10.0} H/W | batch={} | {:.1} C",
+                wg,
+                s.hashrate_hs / 1e6,
+                s.total_watts,
+                h_w,
+                calibrated_batch,
+                s.gpu_temp_end_c
+            );
+            points.push(ParetoTunePoint {
+                label: format!("gpu-opencl-wg{wg}"),
+                cpu_threads: 0,
+                gpu_enabled: true,
+                gpu_wg_size: wg,
+                gpu_batch_nonces: calibrated_batch,
+                mean_hs: s.hashrate_hs,
+                mean_watts: s.total_watts,
+                hash_per_watt: h_w,
+                gpu_temp_c: s.gpu_temp_end_c,
+            });
+        }
+    }
+
+    let best_throughput = points
+        .iter()
+        .max_by(|a, b| a.mean_hs.total_cmp(&b.mean_hs))
+        .cloned()
+        .ok_or_else(|| "Pareto auto-tuner produced no points".to_string())?;
+    let best_efficiency = points
+        .iter()
+        .max_by(|a, b| a.hash_per_watt.total_cmp(&b.hash_per_watt))
+        .cloned()
+        .unwrap_or_else(|| best_throughput.clone());
+
+    println!(
+        "[PARETO OPTIMAL] Max Throughput: {} ({:.2} MH/s @ {:.1} W) | Max Efficiency: {} ({:.0} H/W)",
+        best_throughput.label,
+        best_throughput.mean_hs / 1e6,
+        best_throughput.mean_watts,
+        best_efficiency.label,
+        best_efficiency.hash_per_watt
+    );
+
+    let mut saved_profile_path = None;
+    if let Some(path) = out_profile_path {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = format!(
+            "# Auto-generated by omnihash-engine v0.6.0 Pareto Auto-Tuner\n\
+[pareto.max_throughput]\nlabel = \"{}\"\ncpu_threads = {}\ngpu_enabled = {}\ngpu_wg_size = {}\ngpu_batch_nonces = {}\nmean_hs = {:.2}\nmean_watts = {:.2}\nhash_per_watt = {:.2}\n\n\
+[pareto.max_efficiency]\nlabel = \"{}\"\ncpu_threads = {}\ngpu_enabled = {}\ngpu_wg_size = {}\ngpu_batch_nonces = {}\nmean_hs = {:.2}\nmean_watts = {:.2}\nhash_per_watt = {:.2}\n",
+            best_throughput.label,
+            best_throughput.cpu_threads,
+            best_throughput.gpu_enabled,
+            best_throughput.gpu_wg_size,
+            best_throughput.gpu_batch_nonces,
+            best_throughput.mean_hs,
+            best_throughput.mean_watts,
+            best_throughput.hash_per_watt,
+            best_efficiency.label,
+            best_efficiency.cpu_threads,
+            best_efficiency.gpu_enabled,
+            best_efficiency.gpu_wg_size,
+            best_efficiency.gpu_batch_nonces,
+            best_efficiency.mean_hs,
+            best_efficiency.mean_watts,
+            best_efficiency.hash_per_watt,
+        );
+        std::fs::write(path, body)
+            .map_err(|e| format!("Failed saving Pareto profile '{}': {}", path, e))?;
+        saved_profile_path = Some(path.to_string());
+    }
+
+    Ok(ParetoTuneReport {
+        best_throughput,
+        best_efficiency,
+        points,
+        saved_profile_path,
+    })
+}

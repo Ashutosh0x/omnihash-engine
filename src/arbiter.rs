@@ -48,25 +48,42 @@ pub fn run_workload_arbiter(info: &OmniHashHardwareInfo, cfg: &OmniConfig) {
     );
     println!("  - Scratchpad-2MiB L3 Benchmark      : IMPLEMENTED (Synthetic memory-hard test; NOT RandomX)");
     println!("  - Monero RandomX (v1)               : IMPLEMENTED & VERIFIED (tevador/RandomX C++20 ABI + CPU physical-first)");
-    println!("  - Ergo Autolykos2                   : NOT IMPLEMENTED (VRAM DAG check only)");
+    println!("  - ETC Etchash (ECIP-1099 Ep. 429)   : CPU CONSENSUS VERIFIED (GPU requires >=6 GiB VRAM)");
+    println!("  - Ergo Autolykos2 (Epoch 26+)       : CPU CONSENSUS VERIFIED (GPU requires >=8 GiB VRAM)");
 
     println!("\n--- Live VRAM & Hardware Capacity Check ---");
-    let checks: [(&str, u64); 5] = [
-        ("Ergo (Autolykos2 ~2.7 GB DAG)", 2_700u64 * 1024 * 1024),
+    let etc_req = crate::platform::algo_plugin::EtchashPlugin::estimate_dag_bytes(25_740_000);
+    let erg_req = crate::platform::algo_plugin::Autolykos2Plugin::estimate_dag_bytes(1_900_000);
+    let etc_label = format!(
+        "Ethereum Classic (Etchash {:.2} GiB)",
+        etc_req as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    let erg_label = format!(
+        "Ergo (Autolykos2 {:.2} GiB DAG)",
+        erg_req as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    let checks: [(String, u64); 5] = [
+        (etc_label, etc_req),
+        (erg_label, erg_req),
         (
-            "Ethereum Classic (ETCHash ~3.85 GB)",
-            3_850u64 * 1024 * 1024,
+            "Ravencoin (KAWPOW ~4.8 GiB)".to_string(),
+            4_800u64 * 1024 * 1024,
         ),
-        ("Ravencoin (KAWPOW ~4.05 GB)", 4_050u64 * 1024 * 1024),
-        ("AI Inference Container (8 GB Min)", 8_000u64 * 1024 * 1024),
-        ("LLM / High-Pay DePIN (12 GB VRAM)", 12_000u64 * 1024 * 1024),
+        (
+            "AI Inference Container (8 GiB Min)".to_string(),
+            8_192u64 * 1024 * 1024,
+        ),
+        (
+            "LLM / High-Pay DePIN (12 GiB VRAM)".to_string(),
+            12_288u64 * 1024 * 1024,
+        ),
     ];
 
     let mut free_vram = 0u64;
     for (label, req_bytes) in &checks {
         let fits = unsafe { ffi::omnihash_check_vram_dag_fit(*req_bytes, &mut free_vram) };
         let status = if fits {
-            "FITS_HARDWARE (Algo Not Implemented)"
+            "FITS_HARDWARE (GPU Kernel >=6/8 GiB Required)"
         } else {
             "REJECTED (Insufficient free VRAM)"
         };
@@ -189,6 +206,30 @@ pub fn run_workload_arbiter(info: &OmniHashHardwareInfo, cfg: &OmniConfig) {
             "  Net Daily Profit/Loss  : ${:.6} USD/day (${:.4} USD/month)",
             net_usd_day,
             net_usd_day * 30.5
+        );
+
+        let hp = crate::platform::economics::compute_btc_hashprice(
+            implied_net_ghs * 1e9,
+            btc_usd,
+            block_reward,
+            0.04,
+        );
+        println!(
+            "  BTC Hashprice (2026)   : ${:.2}/PH/s/day ({:.8} BTC/PH/s/day)",
+            hp.usd_per_phs_day, hp.btc_per_phs_day
+        );
+        println!(
+            "  2028 Epoch 6 (1.5625)  : ${:.2}/PH/s/day | Break-Even <= {:.1} J/TH ($0.05) / {:.1} J/TH ($0.12)",
+            hp.epoch6_usd_per_phs_day,
+            hp.epoch6_break_even_j_per_th_at_005,
+            hp.epoch6_break_even_j_per_th_at_012
+        );
+        let scrypt = crate::platform::economics::compute_ltc_doge_auxpow_economics(
+            30_100.0, 1.6e15, 95.0, 0.22,
+        );
+        println!(
+            "  LTC + DOGE AuxPoW Est  : Combined ${:.6}/day (DOGE share={:.1}% @ 30.1 kH/s baseline)",
+            scrypt.combined_usd_per_day, scrypt.doge_share_pct
         );
         println!("\n  NOTE: Theoretical expectation != pool payout. Minimum payout thresholds");
         println!(

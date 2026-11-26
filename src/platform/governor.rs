@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -30,6 +32,7 @@ pub struct WorkloadCandidate {
     pub payout_address: Option<String>,
     pub expected_gross_usd_per_hr: f64,
     pub expected_wall_watts: f64,
+    pub wear_penalty_usd_hr: f64,
     pub forecast_confidence: f64,
     pub source: &'static str,
 }
@@ -41,6 +44,36 @@ pub struct ExplainableDecision {
     pub spot_kwh_usd: f64,
     pub reason: String,
     pub safety_overrides_applied: Vec<String>,
+}
+
+/// Optional read-only probe checking if a local AI inference daemon (e.g. `llama.cpp` server on RFC1918/loopback)
+/// is healthy and eligible to join `WorkloadGovernor`'s hybrid PoW <-> AI/HPC auction (`P5`).
+pub fn probe_local_ai_inference_slot(addr: SocketAddr, timeout: Duration) -> bool {
+    if !addr.ip().is_loopback()
+        && match addr.ip() {
+            std::net::IpAddr::V4(ip) => !ip.is_private(),
+            std::net::IpAddr::V6(_) => true,
+        }
+    {
+        return false;
+    }
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /health HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        addr
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    if s.take(4096).read_to_string(&mut resp).is_err() {
+        return false;
+    }
+    resp.contains("200")
 }
 
 pub struct WorkloadGovernor {
@@ -111,8 +144,8 @@ impl WorkloadGovernor {
                 continue;
             }
 
-            let elec_usd_hr = (c.expected_wall_watts / 1000.0) * spot_kwh_usd.max(0.0);
-            let net_usd_hr = c.expected_gross_usd_per_hr - elec_usd_hr;
+            let elec_usd_hr = (c.expected_wall_watts / 1000.0) * spot_kwh_usd;
+            let net_usd_hr = c.expected_gross_usd_per_hr - elec_usd_hr - c.wear_penalty_usd_hr;
             valid_scored.push((c, net_usd_hr));
         }
 
@@ -176,8 +209,8 @@ impl WorkloadGovernor {
             net_usd_per_hr: best_net,
             spot_kwh_usd,
             reason: format!(
-                "Selected {:?} via {} (net=${:.5}/hr)",
-                best.kind, best.source, best_net
+                "Selected {:?} via {} (net=${:.5}/hr, spot=${:.4}/kWh)",
+                best.kind, best.source, best_net, spot_kwh_usd
             ),
             safety_overrides_applied: overrides,
         }

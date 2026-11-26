@@ -86,7 +86,7 @@ impl MiningInstanceLockGuard {
             match OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(mut f) => {
                     let payload = format!(
-                        "pid={}\nstarted_unix={}\nversion=0.5.3\n",
+                        "pid={}\nstarted_unix={}\nversion=0.6.0\n",
                         std::process::id(),
                         unix_now()
                     );
@@ -1549,6 +1549,11 @@ impl LiveMiningSupervisor {
         } else {
             None
         };
+        let keep_awake_ok = if opts.continuous {
+            unsafe { ffi::omnihash_set_execution_state(true) }
+        } else {
+            false
+        };
         let binary_sha256 = verify_runtime_binary_integrity()?;
 
         let started = unix_now();
@@ -1645,11 +1650,12 @@ impl LiveMiningSupervisor {
                 time_hms: format_hms(started),
                 tag: "INFO".to_string(),
                 message: format!(
-                    "Session {} initialized [{}] | BinarySHA={}.. | Mode={} | Workers={} | RSS={:.1} MiB | RAM={:.1}% (Max={:.1}%)",
+                    "Session {} initialized [{}] | BinarySHA={}.. | Mode={} | KeepAwake={} | Workers={} | RSS={:.1} MiB | RAM={:.1}% (Max={:.1}%)",
                     session_id,
                     operating_mode_label,
                     &binary_sha256[..12.min(binary_sha256.len())],
                     opts.device_mode.label(),
+                    keep_awake_ok,
                     targets.len(),
                     (init_det.process_rss_bytes as f64) / (1024.0 * 1024.0),
                     init_det.ram_used_pct,
@@ -2361,6 +2367,7 @@ impl LiveMiningSupervisor {
         if let Some(m) = self.monitor_handle.take() {
             let _ = m.join();
         }
+        let _ = unsafe { ffi::omnihash_set_execution_state(false) };
         self.lock_guard.take();
     }
 

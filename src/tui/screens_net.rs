@@ -206,6 +206,15 @@ pub fn render_network_explorer(f: &mut Frame, area: Rect, snap: &EngineSnapshot,
             "Global Hashrate  : {}",
             fmt_hashrate(m.and_then(|x| x.network_hashrate_hs))
         )));
+        if sel == CoinId::Btc {
+            lines.push(Line::from(
+                "2026 Protocol    : Cluster Mempool | Core v30 IPC | Citrea/BitVM2 | OP_CAT",
+            ));
+        } else if sel == CoinId::Xmr {
+            lines.push(Line::from(
+                "2026 Protocol    : RandomX (Fast 2080MiB / HugePages) | Tari (XTM) AuxPoW | FCMP++",
+            ));
+        }
     }
 
     f.render_widget(
@@ -476,10 +485,64 @@ pub fn render_profitability(f: &mut Frame, area: Rect, snap: &EngineSnapshot) {
         ],
     };
 
+    let btc_net_hs = btc_diff
+        .map(|d| d * 4_294_967_296.0 / 600.0)
+        .unwrap_or(1.05e21);
+    let btc_hp = crate::platform::economics::compute_btc_hashprice(
+        btc_net_hs,
+        btc_spot.unwrap_or(61_000.0),
+        3.125,
+        0.04,
+    );
+    let scrypt_aux = crate::platform::economics::compute_ltc_doge_auxpow_economics(
+        snap.ltc_measured_khs * 1e3,
+        1.6e15,
+        ltc_spot.unwrap_or(95.0),
+        0.22,
+    );
+    let xmr_xtm = crate::platform::economics::compute_xmr_xtm_merge_economics(
+        snap.xmr_measured_hs,
+        xmr_diff.map(|d| d / 120.0).unwrap_or(6.8e9),
+        xmr_spot.unwrap_or(505.0),
+        0.20,
+        xmr_w,
+        kwh_rate,
+    );
+
     let rows: Vec<Row> = [
         btc_row,
         xmr_row,
         ltc_row,
+        vec![
+            "BTC Hashprice".into(),
+            "1 PH/s Ref".into(),
+            format!("{:.6} BTC", btc_hp.btc_per_phs_day),
+            format!("${:.2}/PH/d", btc_hp.usd_per_phs_day),
+            "—".into(),
+            format!("${:.2} Ep6", btc_hp.epoch6_usd_per_phs_day),
+            format!("{:.1} J/TH", btc_hp.epoch6_break_even_j_per_th_at_005),
+            "Epoch 6 @1.05M".into(),
+        ],
+        vec![
+            "XMR + Tari XTM".into(),
+            format!("{:.2} H/s", snap.xmr_measured_hs),
+            "Merge ~+20%".into(),
+            format!("${:.4}", xmr_xtm.combined_usd_per_day),
+            format!("${:.4}", xmr_elec_day),
+            format!("${:.4}", xmr_xtm.net_usd_per_day_after_power),
+            format!("${:.5}/kWh", xmr_xtm.break_even_kwh_usd),
+            "P2Pool-Nano".into(),
+        ],
+        vec![
+            "LTC + DOGE Aux".into(),
+            format!("{:.2} kH/s", snap.ltc_measured_khs),
+            format!("DOGE {:.1}%", scrypt_aux.doge_share_pct),
+            format!("${:.5}", scrypt_aux.combined_usd_per_day),
+            format!("${:.4}", ltc_elec_day),
+            format!("${:.4}", scrypt_aux.combined_usd_per_day - ltc_elec_day),
+            "Merged Scrypt".into(),
+            "AuxPoW".into(),
+        ],
         vec![
             "ETH PoS".into(),
             "0 (PoS)".into(),
@@ -747,7 +810,7 @@ pub fn render_help_modal(f: &mut Frame, area: Rect) {
     f.render_widget(Clear, box_area);
     let help = vec![
         Line::from(Span::styled(
-            "OmniHash-Engine v0.5.3 Keyboard & Mouse Guide",
+            "OmniHash-Engine v0.6.0 Keyboard & Mouse Guide",
             Style::default()
                 .fg(ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),

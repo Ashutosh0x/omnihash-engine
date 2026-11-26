@@ -57,3 +57,60 @@ pub fn scan_for_prohibited_secret(raw_input: &str) -> Result<(), SecretRejection
 
     Ok(())
 }
+
+/// Validates a Bitcoin watch-only BIP-380 output descriptor (`wpkh`, `tr`, `wsh`, `sh`, `pkh`),
+/// permanently rejecting embedded extended private keys (`xprv`/`tprv`/`yprv`/`zprv`), WIFs, or seeds.
+pub fn validate_watchonly_descriptor(descriptor: &str) -> Result<String, String> {
+    let trimmed = descriptor.trim();
+    if trimmed.is_empty() {
+        return Err("Empty descriptor".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for secret_tok in [
+        "xprv",
+        "tprv",
+        "yprv",
+        "zprv",
+        "uprv",
+        "vprv",
+        "spend_key",
+        "mnemonic",
+        "seed",
+    ] {
+        if lower.contains(secret_tok) {
+            return Err(format!(
+                "SECURITY BLOCK: Watch-only descriptor cannot contain private key material ('{}')",
+                secret_tok
+            ));
+        }
+    }
+    if scan_for_prohibited_secret(trimmed).is_err() {
+        return Err("SECURITY BLOCK: Prohibited secret detected in descriptor".to_string());
+    }
+    let body = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let kind = if body.starts_with("wpkh(") && body.ends_with(')') {
+        "BIP-380 Watch-Only P2WPKH"
+    } else if body.starts_with("tr(") && body.ends_with(')') {
+        "BIP-386 Watch-Only Taproot (P2TR)"
+    } else if body.starts_with("wsh(") && body.ends_with(')') {
+        "BIP-380 Watch-Only P2WSH"
+    } else if (body.starts_with("sh(") || body.starts_with("pkh(")) && body.ends_with(')') {
+        "BIP-380 Watch-Only Script/Legacy"
+    } else {
+        return Err(
+            "Unsupported descriptor wrapper (expected wpkh(...), tr(...), wsh(...), sh(...), or pkh(...))"
+                .to_string(),
+        );
+    };
+    let inner_ok = body.contains("xpub")
+        || body.contains("tpub")
+        || body.contains("ypub")
+        || body.contains("zpub")
+        || body
+            .split(&['(', ')', ',', '/'][..])
+            .any(|seg| seg.len() >= 64 && seg.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !inner_ok {
+        return Err("Descriptor lacks recognizable public key or xpub/tpub/zpub".to_string());
+    }
+    Ok(kind.to_string())
+}

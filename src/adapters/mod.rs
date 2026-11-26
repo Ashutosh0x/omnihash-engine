@@ -1,12 +1,15 @@
 #![cfg_attr(not(feature = "tui"), allow(dead_code))]
 
 pub mod blockchain;
+pub mod energy;
 pub mod json;
 pub mod market;
 pub mod node_rpc;
 pub mod ws_feed;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoinId {
@@ -210,6 +213,107 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Resolves an optional SOCKS5/Tor proxy URL from `$OMNIHASH_PROXY` (e.g. `socks5h://127.0.0.1:9050`).
+pub fn configured_proxy_url() -> Option<String> {
+    std::env::var("OMNIHASH_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Pure-`std` TCP connector supporting direct connections or RFC 1928 SOCKS5 (`socks5h://host:port`)
+/// remote-DNS Tor routing with zero external crates.
+pub fn connect_tcp_with_optional_socks5(
+    target_host: &str,
+    target_port: u16,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        let mut addrs = format!("{}:{}", target_host, target_port)
+            .to_socket_addrs()
+            .map_err(|e| {
+                format!(
+                    "DNS resolution failed for {}:{}: {}",
+                    target_host, target_port, e
+                )
+            })?;
+        let sa = addrs
+            .next()
+            .ok_or_else(|| format!("No socket address for {}:{}", target_host, target_port))?;
+        return TcpStream::connect_timeout(&sa, timeout)
+            .map_err(|e| format!("TCP connect {}:{}: {}", target_host, target_port, e));
+    };
+
+    let stripped = raw_proxy
+        .strip_prefix("socks5h://")
+        .or_else(|| raw_proxy.strip_prefix("socks5://"))
+        .unwrap_or(raw_proxy);
+    let mut p_addrs = stripped
+        .to_socket_addrs()
+        .map_err(|e| format!("SOCKS5 proxy resolve '{}': {}", stripped, e))?;
+    let psa = p_addrs
+        .next()
+        .ok_or_else(|| format!("Invalid SOCKS5 proxy address '{}'", stripped))?;
+
+    let mut sock = TcpStream::connect_timeout(&psa, timeout)
+        .map_err(|e| format!("SOCKS5 connect '{}': {}", stripped, e))?;
+    let _ = sock.set_read_timeout(Some(timeout));
+    let _ = sock.set_write_timeout(Some(timeout));
+
+    // RFC 1928 Greeting: VER=5, NMETHODS=1, METHOD=0x00 (No Auth)
+    sock.write_all(&[0x05, 0x01, 0x00])
+        .map_err(|e| format!("SOCKS5 greeting write: {}", e))?;
+    let mut greet_resp = [0u8; 2];
+    sock.read_exact(&mut greet_resp)
+        .map_err(|e| format!("SOCKS5 greeting read: {}", e))?;
+    if greet_resp != [0x05, 0x00] {
+        return Err(format!(
+            "SOCKS5 proxy rejected no-auth greeting (resp={:?})",
+            greet_resp
+        ));
+    }
+
+    let host_bytes = target_host.as_bytes();
+    if host_bytes.is_empty() || host_bytes.len() > 255 {
+        return Err("Target hostname invalid length for SOCKS5 ATYP=0x03".to_string());
+    }
+    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+    req.extend_from_slice(host_bytes);
+    req.extend_from_slice(&target_port.to_be_bytes());
+    sock.write_all(&req)
+        .map_err(|e| format!("SOCKS5 connect write: {}", e))?;
+
+    let mut rep_hdr = [0u8; 4];
+    sock.read_exact(&mut rep_hdr)
+        .map_err(|e| format!("SOCKS5 connect reply read: {}", e))?;
+    if rep_hdr[0] != 0x05 || rep_hdr[1] != 0x00 {
+        return Err(format!(
+            "SOCKS5 proxy refused tunnel (REP=0x{:02x})",
+            rep_hdr[1]
+        ));
+    }
+    match rep_hdr[3] {
+        0x01 => {
+            let mut rest = [0u8; 6];
+            sock.read_exact(&mut rest).map_err(|e| e.to_string())?;
+        }
+        0x03 => {
+            let mut l = [0u8; 1];
+            sock.read_exact(&mut l).map_err(|e| e.to_string())?;
+            let mut rest = vec![0u8; (l[0] as usize) + 2];
+            sock.read_exact(&mut rest).map_err(|e| e.to_string())?;
+        }
+        0x04 => {
+            let mut rest = [0u8; 18];
+            sock.read_exact(&mut rest).map_err(|e| e.to_string())?;
+        }
+        other => return Err(format!("Unknown SOCKS5 reply ATYP 0x{:02x}", other)),
+    }
+    Ok(sock)
 }
 
 #[cfg(test)]

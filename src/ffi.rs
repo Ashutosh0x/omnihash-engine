@@ -223,6 +223,10 @@ extern "C" {
         work: *const OmniHashWorkPayload,
         result: *mut OmniHashResult,
     ) -> bool;
+    pub fn omnihash_execute_cuda_sha256d_batch(
+        work: *const OmniHashWorkPayload,
+        result: *mut OmniHashResult,
+    ) -> bool;
     pub fn omnihash_execute_cpu_scrypt_batch(
         header80: *const u8,
         start_nonce: u32,
@@ -249,10 +253,21 @@ extern "C" {
         out_clock_mhz: *mut u32,
     ) -> bool;
 
+    #[allow(dead_code)]
     pub fn omnihash_https_get(
         host: *const c_char,
         port: u16,
         path: *const c_char,
+        out_buf: *mut c_char,
+        out_cap: u32,
+        out_len: *mut u32,
+        out_status: *mut i32,
+    ) -> bool;
+    pub fn omnihash_https_get_with_proxy(
+        host: *const c_char,
+        port: u16,
+        path: *const c_char,
+        proxy_url: *const c_char,
         out_buf: *mut c_char,
         out_cap: u32,
         out_len: *mut u32,
@@ -275,6 +290,7 @@ extern "C" {
     pub fn omnihash_ctrl_c_requested() -> bool;
     pub fn omnihash_clear_ctrl_c_requested();
     pub fn omnihash_is_pid_alive(pid: u32) -> bool;
+    pub fn omnihash_set_execution_state(keep_awake: bool) -> bool;
 }
 
 pub fn cstr_to_string(buf: &[c_char]) -> String {
@@ -296,7 +312,7 @@ pub fn cstr_from_ptr(buf: &[c_char]) -> String {
 }
 
 pub fn https_get_string(host: &str, port: u16, path: &str) -> Result<String, String> {
-    https_get_string_with_cap(host, port, path, 65_536)
+    https_get_string_via_proxy(host, port, path, None, 65_536)
 }
 
 pub fn https_get_string_with_cap(
@@ -305,17 +321,36 @@ pub fn https_get_string_with_cap(
     path: &str,
     cap_bytes: usize,
 ) -> Result<String, String> {
+    https_get_string_via_proxy(host, port, path, None, cap_bytes)
+}
+
+pub fn https_get_string_via_proxy(
+    host: &str,
+    port: u16,
+    path: &str,
+    proxy_url: Option<&str>,
+    cap_bytes: usize,
+) -> Result<String, String> {
     let c_host = CString::new(host).map_err(|e| e.to_string())?;
     let c_path = CString::new(path).map_err(|e| e.to_string())?;
+    let c_proxy = proxy_url
+        .filter(|s| !s.trim().is_empty())
+        .map(CString::new)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let mut buf = vec![0i8; cap_bytes.max(4096)];
     let mut out_len = 0u32;
     let mut status = 0i32;
 
     let ok = unsafe {
-        omnihash_https_get(
+        omnihash_https_get_with_proxy(
             c_host.as_ptr(),
             port,
             c_path.as_ptr(),
+            c_proxy
+                .as_ref()
+                .map(|p| p.as_ptr())
+                .unwrap_or(std::ptr::null()),
             buf.as_mut_ptr(),
             buf.len() as u32,
             &mut out_len,

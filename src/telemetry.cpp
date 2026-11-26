@@ -357,6 +357,30 @@ uint64_t read_linux_rapl_uj() {
     return 0;
 }
 
+double sample_linux_rapl_watts(uint64_t now_ns, uint64_t energy_uj) {
+    static std::mutex mu;
+    static uint64_t prev_ns = 0;
+    static uint64_t prev_uj = 0;
+    static double last_watts = 0.0;
+    std::lock_guard<std::mutex> lk(mu);
+    if (prev_ns > 0 && now_ns > prev_ns && energy_uj >= prev_uj) {
+        uint64_t dt_ns = now_ns - prev_ns;
+        if (dt_ns >= 50000000ULL) {
+            double watts = static_cast<double>(energy_uj - prev_uj) /
+                           (static_cast<double>(dt_ns) / 1000.0);
+            if (watts >= 0.0 && watts <= 1000.0) {
+                last_watts = watts;
+            }
+            prev_ns = now_ns;
+            prev_uj = energy_uj;
+        }
+    } else {
+        prev_ns = now_ns;
+        prev_uj = energy_uj;
+    }
+    return last_watts;
+}
+
 } // namespace
 
 extern bool omnihash_probe_opencl(OmniHashHardwareInfo* info);
@@ -499,6 +523,7 @@ extern "C" void omnihash_get_telemetry(OmniHashTelemetrySnapshot* out_snap) {
     if (g_cpu_has_rapl) {
         snap.cpu_energy_measured = true;
         snap.cpu_energy_uj = read_linux_rapl_uj();
+        snap.cpu_power_watts = sample_linux_rapl_watts(snap.timestamp_ns, snap.cpu_energy_uj);
         std::snprintf(snap.cpu_power_source, sizeof(snap.cpu_power_source), "RAPL_MSR");
     } else {
         snap.cpu_energy_measured = false;
@@ -898,3 +923,31 @@ extern "C" bool omnihash_is_pid_alive(uint32_t pid) {
     return errno == EPERM;
 #endif
 }
+
+extern "C" bool omnihash_set_execution_state(bool keep_awake) {
+#ifdef _WIN32
+    EXECUTION_STATE flags = keep_awake ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS;
+    return SetThreadExecutionState(flags) != 0;
+#else
+    (void)keep_awake;
+    return true;
+#endif
+}
+
+#if !defined(OMNIHASH_HAS_CUDA) || OMNIHASH_HAS_CUDA == 0
+extern "C" bool omnihash_execute_cuda_sha256d_batch(
+    const OmniHashWorkPayload* work,
+    OmniHashResult* result
+) {
+    (void)work;
+    if (result) {
+        std::memset(result, 0, sizeof(*result));
+        std::snprintf(
+            result->error_message,
+            sizeof(result->error_message),
+            "CUDA toolkit (nvcc) not compiled in this binary"
+        );
+    }
+    return false;
+}
+#endif

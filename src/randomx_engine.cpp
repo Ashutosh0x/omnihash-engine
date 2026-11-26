@@ -17,6 +17,7 @@
   #define WIN32_LEAN_AND_MEAN
   #define NOMINMAX
   #include <windows.h>
+  #include <ntsecapi.h>
   #include <intrin.h>
 #else
   #include <unistd.h>
@@ -159,8 +160,56 @@ bool probe_windows_huge_pages(uint64_t* out_page_size, bool* out_priv, char* out
     if (out_priv) *out_priv = true;
     copy_str(out_note, note_cap, "2 MiB Large Pages active (SeLockMemoryPrivilege verified)");
     return true;
+#elif defined(__linux__)
+    uint64_t hp_total = 0;
+    uint64_t hp_free = 0;
+    uint64_t hp_size_kb = 0;
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f) {
+        char key[64]{};
+        uint64_t val = 0;
+        while (std::fscanf(f, "%63s %llu", key, reinterpret_cast<unsigned long long*>(&val)) == 2) {
+            if (std::strcmp(key, "HugePages_Total:") == 0) hp_total = val;
+            else if (std::strcmp(key, "HugePages_Free:") == 0) hp_free = val;
+            else if (std::strcmp(key, "Hugepagesize:") == 0) hp_size_kb = val;
+            int ch = 0;
+            while ((ch = std::fgetc(f)) != '\n' && ch != EOF) {}
+        }
+        std::fclose(f);
+    }
+    uint64_t gib_pages = 0;
+    FILE* fg = std::fopen("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages", "r");
+    if (fg) {
+        if (std::fscanf(fg, "%llu", reinterpret_cast<unsigned long long*>(&gib_pages)) != 1) {
+            gib_pages = 0;
+        }
+        std::fclose(fg);
+    }
+    if (gib_pages > 0) {
+        if (out_page_size) *out_page_size = 1024ULL * 1024ULL * 1024ULL;
+        if (out_priv) *out_priv = true;
+        copy_str(out_note, note_cap, "Linux 1 GiB HugePages active");
+        return true;
+    }
+    if (hp_free > 0 || hp_total > 0) {
+        if (out_page_size) *out_page_size = hp_size_kb > 0 ? hp_size_kb * 1024ULL : (2ULL * 1024ULL * 1024ULL);
+        if (out_priv) *out_priv = (hp_free > 0);
+        char msg[256]{};
+        std::snprintf(
+            msg,
+            sizeof(msg),
+            "Linux HugePages detected (%llu free / %llu total @ %llu KiB)",
+            static_cast<unsigned long long>(hp_free),
+            static_cast<unsigned long long>(hp_total),
+            static_cast<unsigned long long>(hp_size_kb)
+        );
+        copy_str(out_note, note_cap, msg);
+        return hp_free > 0;
+    }
+    copy_str(out_note, note_cap, "No Linux HugePages reserved (sudo sysctl -w vm.nr_hugepages=1280 for +15-20% H/s)");
+    return false;
 #else
-    copy_str(out_note, note_cap, "POSIX huge page probe: rely on /proc/sys/vm/nr_hugepages");
+    copy_str(out_note, note_cap, "Huge page auto-probe unsupported on this OS");
     return false;
 #endif
 }
@@ -995,4 +1044,100 @@ extern "C" int32_t omni_rx_verify_vectors(bool test_fast_if_available, OmniRxVer
     bool all_ok = rep.light_interp_ok && rep.light_jit_ok && rep.soft_aes_ok && rep.commitment_ok &&
                   (!rep.fast_mode_tested || rep.fast_mode_ok);
     return all_ok ? 0 : -10;
+}
+
+extern "C" int32_t omni_rx_check_or_grant_hugepages(
+    bool attempt_grant,
+    char* out_msg,
+    uint32_t msg_cap
+) {
+    uint64_t ps = 0;
+    bool priv = false;
+    char note[256]{};
+    if (probe_windows_huge_pages(&ps, &priv, note, sizeof(note))) {
+        copy_str(out_msg, msg_cap, note);
+        return 0;
+    }
+
+#ifdef _WIN32
+    if (!attempt_grant) {
+        copy_str(out_msg, msg_cap, note);
+        return -1;
+    }
+
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        copy_str(out_msg, msg_cap, "Failed opening process token to inspect current user SID");
+        return -1;
+    }
+    DWORD needed = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(tok);
+        copy_str(out_msg, msg_cap, "Failed querying process TokenUser buffer length");
+        return -1;
+    }
+    std::vector<uint8_t> buf(needed);
+    if (!GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) {
+        CloseHandle(tok);
+        copy_str(out_msg, msg_cap, "GetTokenInformation(TokenUser) failed");
+        return -1;
+    }
+    CloseHandle(tok);
+    auto* user_tok = reinterpret_cast<TOKEN_USER*>(buf.data());
+
+    LSA_OBJECT_ATTRIBUTES obj_attr{};
+    LSA_HANDLE policy = nullptr;
+    NTSTATUS st = LsaOpenPolicy(
+        nullptr,
+        &obj_attr,
+        POLICY_LOOKUP_NAMES | POLICY_CREATE_ACCOUNT,
+        &policy
+    );
+    if (st != 0) {
+        ULONG win_err = LsaNtStatusToWinError(st);
+        char m[256]{};
+        std::snprintf(
+            m,
+            sizeof(m),
+            "SeLockMemoryPrivilege unavailable (%s). Run terminal as Administrator once to execute `LsaAddAccountRights(SeLockMemoryPrivilege)` (WinErr=%lu).",
+            note,
+            static_cast<unsigned long>(win_err)
+        );
+        copy_str(out_msg, msg_cap, m);
+        return -1;
+    }
+
+    const wchar_t* priv_name = L"SeLockMemoryPrivilege";
+    LSA_UNICODE_STRING right{};
+    right.Buffer = const_cast<wchar_t*>(priv_name);
+    right.Length = static_cast<USHORT>(wcslen(priv_name) * sizeof(wchar_t));
+    right.MaximumLength = right.Length + sizeof(wchar_t);
+
+    st = LsaAddAccountRights(policy, user_tok->User.Sid, &right, 1);
+    LsaClose(policy);
+    if (st == 0) {
+        copy_str(
+            out_msg,
+            msg_cap,
+            "Granted SeLockMemoryPrivilege (2 MiB Large Pages) to current Windows account. Sign out/in once or open a fresh terminal so the new token applies."
+        );
+        return 1;
+    }
+
+    ULONG win_err = LsaNtStatusToWinError(st);
+    char m[256]{};
+    std::snprintf(
+        m,
+        sizeof(m),
+        "LsaAddAccountRights denied (WinErr=%lu). Re-run from an elevated Administrator terminal or grant Lock Pages in Memory via secpol.msc.",
+        static_cast<unsigned long>(win_err)
+    );
+    copy_str(out_msg, msg_cap, m);
+    return -1;
+#else
+    (void)attempt_grant;
+    copy_str(out_msg, msg_cap, note);
+    return -1;
+#endif
 }

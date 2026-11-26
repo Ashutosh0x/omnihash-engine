@@ -69,6 +69,8 @@ pub fn cmd_randomx_hardware() {
                 caps.huge_page_size_bytes / 1024,
                 cbuf_to_string(&caps.huge_page_note)
             );
+            let (hp_rc, hp_msg) = engine::check_or_grant_hugepages(false);
+            println!("  HugePages Probe    : [rc={}] {}", hp_rc, hp_msg);
         }
         Err(e) => {
             eprintln!("[ERROR] {}", e);
@@ -141,6 +143,7 @@ pub fn handle_randomx_command(
     let mut local_test = false;
     let mut live = false;
     let mut test_fast = true;
+    let mut p2pool_tier = String::from("auto");
     let mut host_port = String::new();
     let mut login = String::new();
     let mut pass = String::from("x");
@@ -283,6 +286,10 @@ pub fn handle_randomx_command(
                 }
                 i += 1;
             }
+            "--p2pool-tier" if i + 1 < args.len() => {
+                p2pool_tier = args[i + 1].to_ascii_lowercase();
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
@@ -290,6 +297,10 @@ pub fn handle_randomx_command(
 
     match sub {
         "hardware" | "info" => cmd_randomx_hardware(),
+        "enable-hugepages" | "hugepages" => {
+            let (rc, msg) = engine::check_or_grant_hugepages(true);
+            println!("[RandomX HugePages Helper] rc={} | {}", rc, msg);
+        }
         "verify" => {
             if let Err(e) = cmd_randomx_verify(test_fast) {
                 eprintln!("[ERROR] {}", e);
@@ -315,6 +326,35 @@ pub fn handle_randomx_command(
                 eprintln!("[ERROR] Profitability analysis failed: {}", e);
                 std::process::exit(1);
             }
+            let hr = hashrate_arg.unwrap_or(1_135.56);
+            let p2p = crate::platform::economics::recommend_p2pool_tier(hr);
+            let xmr_xtm = crate::platform::economics::compute_xmr_xtm_merge_economics(
+                hr,
+                6.8e9,
+                xmr_usd_arg.unwrap_or(505.0),
+                0.20,
+                watts_arg.unwrap_or(28.0),
+                cfg.electricity_usd_per_kwh,
+            );
+            let chosen_tier = match p2pool_tier.as_str() {
+                "main" => "Main (user override)",
+                "mini" => "Mini (user override)",
+                "nano" => "Nano (user override)",
+                _ => p2p.tier.as_str(),
+            };
+            println!(
+                "  [P2Pool Advisor]  Recommended={} (Selected={}) | {}",
+                p2p.tier.as_str(),
+                chosen_tier,
+                p2p.rationale
+            );
+            println!(
+                "  [XMR + Tari XTM]  XMR=${:.4}/day + XTM(20% merge est)=${:.4}/day = ${:.4}/day (Break-even <= ${:.5}/kWh)",
+                xmr_xtm.xmr_usd_per_day,
+                xmr_xtm.xtm_usd_per_day,
+                xmr_xtm.combined_usd_per_day,
+                xmr_xtm.break_even_kwh_usd
+            );
         }
         "stop" => {
             request_stop_signal();
@@ -432,9 +472,10 @@ pub fn print_randomx_usage() {
     println!("Usage: omnihash-engine randomx <subcommand> [options]\n");
     println!("Subcommands:");
     println!("  hardware              Detect AES-NI, SSSE3, AVX2, JIT, Huge Pages, NUMA & Fast/Light RAM fit");
+    println!("  enable-hugepages      Probe or grant Windows SeLockMemoryPrivilege / Linux 2MiB+1GiB HugePages");
     println!("  verify [--no-fast]    Verify official tevador/RandomX consensus vectors (Light/Fast, JIT/Interp, Soft-AES)");
     println!("  benchmark             Multi-run RandomX benchmark (--threads N --mode auto|fast|light --jit|--interpreter --huge-pages|--no-huge-pages --seconds S --runs R --csv PATH)");
-    println!("  pool                  Monero CryptoNote JSON-RPC pool miner (--local-test | --live --host H:P --user XMR_ADDR [--wallet-config PATH] [--tls])");
+    println!("  pool                  Monero CryptoNote JSON-RPC pool miner (--local-test | --live --host H:P --user XMR_ADDR [--p2pool-tier auto|main|mini|nano] [--tls])");
     println!("  stop                  Request clean stop of active RandomX worker threads");
     println!(
         "  status                Show active worker status, hardware caps & host thermals/RAM"

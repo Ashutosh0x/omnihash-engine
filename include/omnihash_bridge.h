@@ -203,6 +203,7 @@ void omnihash_compute_midstate(const uint8_t chunk1_64[64], uint32_t out_midstat
 // Compute Execution
 void omnihash_execute_cpu_batch(const OmniHashWorkPayload* work, OmniHashResult* result);
 bool omnihash_execute_gpu_batch(const OmniHashWorkPayload* work, OmniHashResult* result);
+bool omnihash_execute_cuda_sha256d_batch(const OmniHashWorkPayload* work, OmniHashResult* result);
 void omnihash_execute_cpu_scrypt_batch(const uint8_t header80[80], uint32_t start_nonce, uint32_t max_nonces, const uint32_t target_be[8], uint32_t flags, OmniHashResult* result);
 bool omnihash_execute_gpu_scrypt_batch(const uint8_t header80[80], uint32_t start_nonce, uint32_t max_nonces, const uint32_t target_be[8], uint32_t gpu_local_size, uint32_t flags, OmniHashResult* result);
 
@@ -211,8 +212,9 @@ bool omnihash_tune_gpu(uint32_t power_limit_watts, bool* out_clamped);
 bool omnihash_check_vram_dag_fit(uint64_t required_dag_bytes, uint64_t* out_free_vram);
 bool omnihash_query_gpu_kernel_caps(uint32_t* out_max_wg, uint32_t* out_pref_mult, uint32_t* out_kern_wg, uint32_t* out_clock_mhz);
 
-// OS-Verified HTTPS Client (WinHTTP on Windows with strict TLS cert validation)
+// OS-Verified HTTPS Client (WinHTTP on Windows with strict TLS cert validation + optional proxy)
 bool omnihash_https_get(const char* host, uint16_t port, const char* path, char* out_buf, uint32_t out_cap, uint32_t* out_len, int32_t* out_status);
+bool omnihash_https_get_with_proxy(const char* host, uint16_t port, const char* path, const char* proxy_url, char* out_buf, uint32_t out_cap, uint32_t* out_len, int32_t* out_status);
 
 // OS-Verified SChannel TCP+TLS Stream (for Stratum --tls on Windows)
 void*   omnihash_tls_connect(const char* host, uint16_t port, int32_t* out_err, char* err_buf, uint32_t err_cap);
@@ -221,11 +223,12 @@ int32_t omnihash_tls_send(void* handle, const uint8_t* data, uint32_t len);
 int32_t omnihash_tls_recv(void* handle, uint8_t* out_buf, uint32_t cap);
 void    omnihash_tls_close(void* handle);
 
-// OS Ctrl+C / SIGINT Signal Handling (for graceful continuous mining shutdown)
+// OS Ctrl+C / SIGINT Signal Handling & Execution State Guard
 bool    omnihash_register_ctrl_handler(void);
 bool    omnihash_ctrl_c_requested(void);
 void    omnihash_clear_ctrl_c_requested(void);
 bool    omnihash_is_pid_alive(uint32_t pid);
+bool    omnihash_set_execution_state(bool keep_awake);
 
 #ifdef __cplusplus
 }

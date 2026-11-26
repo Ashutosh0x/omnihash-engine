@@ -1,6 +1,6 @@
 [package]
 name = "omnihash-engine"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2021"
 description = "Zero-fee C++20 / OpenCL / RandomX / CUDA cryptographic engine, hardware telemetry, live intelligence adapters, and Ratatui TUI"
 license = "MIT"

@@ -163,6 +163,8 @@ pub fn collect_wallet_rpc_overview_with_config(
                 wallet::NetworkKind::Ergo => "ERG",
                 wallet::NetworkKind::EthereumClassic => "ETC",
                 wallet::NetworkKind::Bitcoin => "BTC",
+                wallet::NetworkKind::Dogecoin => "DOGE",
+                wallet::NetworkKind::Tari => "XTM",
             };
             if let Some(ref url) = p.rpc_url {
                 let (u, pass) = wallet::resolve_rpc_credentials(p);
@@ -194,7 +196,9 @@ pub fn collect_wallet_rpc_overview_with_config(
                         }
                         if matches!(
                             p.network,
-                            wallet::NetworkKind::Bitcoin | wallet::NetworkKind::Litecoin
+                            wallet::NetworkKind::Bitcoin
+                                | wallet::NetworkKind::Litecoin
+                                | wallet::NetworkKind::Dogecoin
                         ) {
                             if let Ok(wb) = wallet::call_readonly_json_rpc(
                                 url,
@@ -402,4 +406,88 @@ fn probe_public_pools() -> Vec<PoolProbeResult> {
         }
     }
     results
+}
+
+/// Read-only Bitcoin Core Cluster Mempool, Core v30+ IPC readiness & template audit (`P1`).
+#[derive(Debug, Clone)]
+pub struct ClusterMempoolStatus {
+    pub rpc_url: String,
+    pub reachable: bool,
+    pub chain: String,
+    pub block_height: u64,
+    pub subversion: String,
+    pub mempool_tx_count: u64,
+    pub mempool_vsize_bytes: u64,
+    pub mempool_min_fee_sat_vb: f64,
+    pub core_v30_ipc_eligible: bool,
+    pub note: String,
+}
+
+pub fn query_bitcoin_cluster_mempool_and_template(
+    rpc_url: &str,
+    rpc_user: Option<&str>,
+    rpc_pass: Option<&str>,
+) -> Result<ClusterMempoolStatus, String> {
+    let bc_raw =
+        wallet::call_readonly_json_rpc(rpc_url, rpc_user, rpc_pass, "getblockchaininfo", "[]")?;
+    let bc_json = super::json::parse_json(&bc_raw)?;
+    let bc = bc_json.get("result").unwrap_or(&bc_json);
+    let chain = bc
+        .get("chain")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main")
+        .to_string();
+    let block_height = bc.get("blocks").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    let mp_raw =
+        wallet::call_readonly_json_rpc(rpc_url, rpc_user, rpc_pass, "getmempoolinfo", "[]")?;
+    let mp_json = super::json::parse_json(&mp_raw)?;
+    let mp = mp_json.get("result").unwrap_or(&mp_json);
+    let mempool_tx_count = mp.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mempool_vsize_bytes = mp.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mempool_min_fee_btc_kvb = mp
+        .get("mempoolminfee")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.00001);
+    let mempool_min_fee_sat_vb = mempool_min_fee_btc_kvb * 100_000.0;
+
+    let net_raw =
+        wallet::call_readonly_json_rpc(rpc_url, rpc_user, rpc_pass, "getnetworkinfo", "[]").ok();
+    let subversion = net_raw
+        .as_deref()
+        .and_then(|b| super::json::parse_json(b).ok())
+        .and_then(|j| {
+            j.get("result")
+                .unwrap_or(&j)
+                .get("subversion")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let core_v30_ipc_eligible =
+        subversion.contains(":30.") || subversion.contains(":31.") || subversion.contains(":29.");
+
+    Ok(ClusterMempoolStatus {
+        rpc_url: rpc_url.to_string(),
+        reachable: true,
+        chain,
+        block_height,
+        subversion: subversion.clone(),
+        mempool_tx_count,
+        mempool_vsize_bytes,
+        mempool_min_fee_sat_vb,
+        core_v30_ipc_eligible,
+        note: if core_v30_ipc_eligible {
+            format!(
+                "Core {} ready for `-ipcbind=unix` / `sv2-tp` sovereign templates",
+                subversion
+            )
+        } else {
+            format!(
+                "Core {} via read-only JSON-RPC (upgrade >= v30 for `-ipcbind` SV2 IPC)",
+                subversion
+            )
+        },
+    })
 }

@@ -270,7 +270,7 @@ impl EngineSnapshot {
             },
             verifications,
             logs: vec![
-                "[INIT] OmniHash v0.5.3 Intelligence & Live Mining Engine initialized.".to_string(),
+                "[INIT] OmniHash v0.6.0 Intelligence & Live Mining Engine initialized.".to_string(),
             ],
             exec_history: Vec::new(),
             settings: OrchestratorSettings {

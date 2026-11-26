@@ -169,6 +169,7 @@ bool omni_rx_mine_batch(
 );
 
 int32_t omni_rx_verify_vectors(bool test_fast_if_available, OmniRxVerifyReport* out_report);
+int32_t omni_rx_check_or_grant_hugepages(bool attempt_grant, char* out_msg, uint32_t msg_cap);
 
 #ifdef __cplusplus
 }

@@ -265,7 +265,23 @@ fn fetch_btc_metrics(health: &mut AdapterHealth) -> Option<NetworkMetrics> {
         }
     }
     if m.fee_summary == "UNAVAILABLE" && m.mempool_txs.is_some() {
-        m.fee_summary = "blockchain.info unconfirmed feed active".to_string();
+        m.fee_summary =
+            "blockchain.info unconfirmed feed active | Cluster Mempool active".to_string();
+    } else if m.fee_summary != "UNAVAILABLE" {
+        m.fee_summary = format!("{} | Cluster Mempool + Core v30 IPC", m.fee_summary);
+    }
+    if let Some(h) = m.height {
+        let next_halving = 1_050_000u64;
+        let rem = next_halving.saturating_sub(h);
+        let est_days = (rem as f64) * 10.0 / 1440.0;
+        let epoch = (h / 210_000) + 1;
+        let pct_mined =
+            ((19_687_500.0 + (h.saturating_sub(840_000) as f64) * 3.125) / 21_000_000.0 * 100.0)
+                .clamp(0.0, 100.0);
+        m.block_reward = format!(
+            "3.125 BTC (Epoch {}) | Next Halving #5 in {} blks (~{:.0}d) | {:.2}% mined",
+            epoch, rem, est_days, pct_mined
+        );
     }
 
     if got_any {

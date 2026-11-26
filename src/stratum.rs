@@ -1147,7 +1147,7 @@ pub fn run_stratum_live_miner(cfg: &StratumLiveRunConfig) -> Result<StratumStats
         };
 
         let _ = stream.write_line(
-            "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"OmniHash-Engine/0.5.3\"]}\n",
+            "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"OmniHash-Engine/0.6.0\"]}\n",
         );
         let auth = format!(
             "{{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"{}\",\"{}\"]}}\n",

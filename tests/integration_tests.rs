@@ -303,13 +303,13 @@ fn integration_cli_v050_help_and_run_all() {
     let _guard = runall_integ_guard();
     let bin = env!("CARGO_BIN_EXE_omnihash-engine");
 
-    // 1. CLI usage lists v0.5.3 TUI, persistent mining, stop & platform entrypoints
+    // 1. CLI usage lists v0.6.0 TUI, persistent mining, stop & platform entrypoints
     let usage = Command::new(bin)
         .output()
         .expect("Failed executing omnihash-engine with no args");
     assert!(usage.status.success());
     let u_str = String::from_utf8_lossy(&usage.stdout);
-    assert!(u_str.contains("v0.5.3"), "Expected v0.5.3 banner");
+    assert!(u_str.contains("v0.6.0"), "Expected v0.6.0 banner");
     assert!(u_str.contains("tui"), "Expected tui subcommand in usage");
     assert!(
         u_str.contains("run-all"),
